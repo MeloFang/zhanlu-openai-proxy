@@ -157,7 +157,7 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
 
 ```json
 {
-  "id": "moma/deepseek-v4.1-flash",
+  "id": "ecloud/moma/deepseek-v4.1-flash",
   "name": "移动 DeepSeek-V4.1-Flash（公网）",
   "vendor": "Custom",
   "url": "http://127.0.0.1:8789/v1",
@@ -168,6 +168,8 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
   "useCustomProtocol": false
 }
 ```
+
+> WorkBuddy 的模型列表是**平铺**的，没有 provider 分组。两个实例用同一个模型名（如 `moma/glm-5.3`）会互相覆盖，所以这里的 `id` 必须带前缀。注意 `id` 是发给上游的模型名，前缀必须与实例的 `MODEL_PREFIX` 一致，代理会在转发前剥掉。
 
 ---
 
