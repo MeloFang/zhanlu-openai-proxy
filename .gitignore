@@ -1,0 +1,24 @@
+# 日志
+*.log
+
+# 凭据（万一被拷进项目目录）
+auth_zhanlu.json
+.zhanlu-auth.key
+*.key
+config.json
+
+# Windows 任务导出 / 备份
+task-*.xml
+*.bak
+*.bak-*
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Node
+node_modules/
+npm-debug.log*
