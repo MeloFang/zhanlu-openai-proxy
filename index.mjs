@@ -224,37 +224,43 @@ async function forward(req, res, upstream, method) {
   };
 
   let body;
+  let parsedBody = null; // 保留解析结果，供 400 重试使用
   if (method === "POST") {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     body = Buffer.concat(chunks);
-
-    // 剥前缀 + 按需规范化 messages。实测（透传直连上游）：
-    // - moma/deepseek-latest-flash 等多模态模型 → 上游直接吃标准 OpenAI 数组（含 image_url），原样透传即可；
-    // - moma/glm 系列等纯文本模型 → 上游连 text 数组段都不认，只认字符串 content → 拼接转字符串。
-    // 判据：数组里只要出现非 text 段（image 等），说明目标是多模态模型，整条原样透传；纯 text 段才拼接。
-    // 只做一件事：设了 MODEL_PREFIX 时剥掉模型名前缀，其余字段（含 messages 数组）原样透传。
-    // 实测 lingji/ecloud 模型池多数是多模态（latest-flash、glm-5.3-flash、qwen3.6、deepseek-v4.1-flash 等），
-    // 上游原生接受标准 OpenAI 数组 content（含 image_url），客户端发什么形状就发什么，代理不加工。
+    // 剥模型名前缀；解析后的对象保存到 parsedBody 供重试用
     try {
       const j = JSON.parse(body.toString("utf8"));
       if (MODEL_PREFIX && typeof j.model === "string") {
         j.model = stripPrefix(j.model);
         body = Buffer.from(JSON.stringify(j), "utf8");
       }
+      parsedBody = j;
     } catch { /* 非 JSON 就原样发 */ }
   }
 
-  try {
-    const r = await fetch(upstream, { method, headers, body });
-    if (!r.ok) {
-      const txt = await r.text();
-      console.log(`[zhanlu-proxy] 上游 ${r.status} @ ${upstream} -> ${txt.slice(0, 200)}`);
-      if (!res.headersSent) res.writeHead(r.status, { "content-type": "application/json; charset=utf-8" });
-      return res.end(JSON.stringify({
-        error: { message: `上游返回 ${r.status}`, upstream, detail: txt.slice(0, 500) },
-      }));
+  // flattenBody：把 messages 里的数组 content 拼成字符串（供纯文本模型重试用）
+  // 多模态模型（deepseek-latest-flash、glm-5.3-flash 等）第一次原样发，能吃数组 content；
+  // 纯文本模型（glm-5.3、deepseek-v4-flash、minimax-2.7）返回 400 "messages结构" → 触发此函数重试
+  const flattenBody = (j) => {
+    if (!j || !Array.isArray(j.messages)) return null;
+    const copy = JSON.parse(JSON.stringify(j));
+    for (const msg of copy.messages) {
+      if (Array.isArray(msg.content)) {
+        msg.content = msg.content
+          .filter((p) => p && p.type === "text")
+          .map((p) => p.text || "")
+          .join("\n")
+          .trim();
+      }
     }
+    return Buffer.from(JSON.stringify(copy), "utf8");
+  };
+
+  const doFetch = (b) => fetch(upstream, { method, headers, body: b });
+
+  const streamResponse = async (r) => {
     res.writeHead(r.status, { "content-type": r.headers.get("content-type") || "application/json" });
     // SSE / 普通响应一律按字节原样透传，保留分帧
     const reader = r.body.getReader();
@@ -262,6 +268,40 @@ async function forward(req, res, upstream, method) {
       const { done, value } = await reader.read();
       if (done) { res.end(); break; }
       res.write(Buffer.from(value));
+    }
+  };
+
+  try {
+    let r = await doFetch(body);
+    if (r.status === 400 && parsedBody) {
+      const txt = await r.text();
+      if (txt.includes("messages结构")) {
+        // 命中纯文本模型的 400：把数组 content 拍平成字符串后重试一次
+        const flat = flattenBody(parsedBody);
+        if (flat) {
+          console.log(`[zhanlu-proxy] 400 messages结构 -> 拍平 content 重试 @ ${parsedBody.model}`);
+          r = await doFetch(flat);
+        }
+      }
+      if (!r.ok) {
+        const txt2 = await r.text();
+        console.log(`[zhanlu-proxy] 上游 ${r.status} @ ${upstream} -> ${txt2.slice(0, 200)}`);
+        if (!res.headersSent) res.writeHead(r.status, { "content-type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify({
+          error: { message: `上游返回 ${r.status}`, upstream, detail: txt2.slice(0, 500) },
+        }));
+      }
+      await streamResponse(r);
+    } else {
+      if (!r.ok) {
+        const txt = await r.text();
+        console.log(`[zhanlu-proxy] 上游 ${r.status} @ ${upstream} -> ${txt.slice(0, 200)}`);
+        if (!res.headersSent) res.writeHead(r.status, { "content-type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify({
+          error: { message: `上游返回 ${r.status}`, upstream, detail: txt.slice(0, 500) },
+        }));
+      }
+      await streamResponse(r);
     }
   } catch (e) {
     const cause = String(e.cause?.message || e.cause || "");
