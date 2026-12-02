@@ -229,17 +229,17 @@ async function forward(req, res, upstream, method) {
     for await (const c of req) chunks.push(c);
     body = Buffer.concat(chunks);
 
-    // 剥前缀 + 规范化 messages：上游只认字符串 content，
-    // 客户端（如 WorkBuddy）常发 [{type:"text"},{type:"image_url"}] 数组形式 → 拼成纯文本、丢弃图片段
+    // 剥前缀 + 按需规范化 messages。实测（透传直连上游）：
+    // - moma/deepseek-latest-flash 等多模态模型 → 上游直接吃标准 OpenAI 数组（含 image_url），原样透传即可；
+    // - moma/glm 系列等纯文本模型 → 上游连 text 数组段都不认，只认字符串 content → 拼接转字符串。
+    // 判据：数组里只要出现非 text 段（image 等），说明目标是多模态模型，整条原样透传；纯 text 段才拼接。
     try {
       const j = JSON.parse(body.toString("utf8"));
       if (MODEL_PREFIX && typeof j.model === "string") j.model = stripPrefix(j.model);
       if (Array.isArray(j.messages)) {
         for (const msg of j.messages) {
-          if (Array.isArray(msg.content)) {
-            msg.content = msg.content
-              .map(p => (p && p.type === "text" && typeof p.text === "string") ? p.text : "")
-              .join("");
+          if (Array.isArray(msg.content) && msg.content.every(p => !p || p.type === "text")) {
+            msg.content = msg.content.map(p => (p && typeof p.text === "string") ? p.text : "").join("");
           }
         }
       }
