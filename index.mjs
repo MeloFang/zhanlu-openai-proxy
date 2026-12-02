@@ -237,9 +237,10 @@ async function forward(req, res, upstream, method) {
       const j = JSON.parse(body.toString("utf8"));
       if (MODEL_PREFIX && typeof j.model === "string") j.model = stripPrefix(j.model);
       if (Array.isArray(j.messages)) {
+        // content 数组 → 一律拼成纯文本；图片段本地视觉链路由客户端处理，网关只收字符串 content
         for (const msg of j.messages) {
-          if (Array.isArray(msg.content) && msg.content.every(p => !p || p.type === "text")) {
-            msg.content = msg.content.map(p => (p && typeof p.text === "string") ? p.text : "").join("");
+          if (Array.isArray(msg.content)) {
+            msg.content = msg.content.map(p => (p && p.type === "text" && typeof p.text === "string") ? p.text : "").join("");
           }
         }
       }
