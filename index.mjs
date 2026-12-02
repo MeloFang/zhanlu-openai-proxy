@@ -233,18 +233,15 @@ async function forward(req, res, upstream, method) {
     // - moma/deepseek-latest-flash 等多模态模型 → 上游直接吃标准 OpenAI 数组（含 image_url），原样透传即可；
     // - moma/glm 系列等纯文本模型 → 上游连 text 数组段都不认，只认字符串 content → 拼接转字符串。
     // 判据：数组里只要出现非 text 段（image 等），说明目标是多模态模型，整条原样透传；纯 text 段才拼接。
+    // 只做一件事：设了 MODEL_PREFIX 时剥掉模型名前缀，其余字段（含 messages 数组）原样透传。
+    // 实测 lingji/ecloud 模型池多数是多模态（latest-flash、glm-5.3-flash、qwen3.6、deepseek-v4.1-flash 等），
+    // 上游原生接受标准 OpenAI 数组 content（含 image_url），客户端发什么形状就发什么，代理不加工。
     try {
       const j = JSON.parse(body.toString("utf8"));
-      if (MODEL_PREFIX && typeof j.model === "string") j.model = stripPrefix(j.model);
-      if (Array.isArray(j.messages)) {
-        // content 数组 → 一律拼成纯文本；图片段本地视觉链路由客户端处理，网关只收字符串 content
-        for (const msg of j.messages) {
-          if (Array.isArray(msg.content)) {
-            msg.content = msg.content.map(p => (p && p.type === "text" && typeof p.text === "string") ? p.text : "").join("");
-          }
-        }
+      if (MODEL_PREFIX && typeof j.model === "string") {
+        j.model = stripPrefix(j.model);
+        body = Buffer.from(JSON.stringify(j), "utf8");
       }
-      body = Buffer.from(JSON.stringify(j), "utf8");
     } catch { /* 非 JSON 就原样发 */ }
   }
 
