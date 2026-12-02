@@ -229,16 +229,22 @@ async function forward(req, res, upstream, method) {
     for await (const c of req) chunks.push(c);
     body = Buffer.concat(chunks);
 
-    // 只在设了 MODEL_PREFIX 时才改写 model 字段，否则字节原样透传
-    if (MODEL_PREFIX) {
-      try {
-        const j = JSON.parse(body.toString("utf8"));
-        if (typeof j.model === "string") {
-          j.model = stripPrefix(j.model);
-          body = Buffer.from(JSON.stringify(j), "utf8");
+    // 剥前缀 + 规范化 messages：上游只认字符串 content，
+    // 客户端（如 WorkBuddy）常发 [{type:"text"},{type:"image_url"}] 数组形式 → 拼成纯文本、丢弃图片段
+    try {
+      const j = JSON.parse(body.toString("utf8"));
+      if (MODEL_PREFIX && typeof j.model === "string") j.model = stripPrefix(j.model);
+      if (Array.isArray(j.messages)) {
+        for (const msg of j.messages) {
+          if (Array.isArray(msg.content)) {
+            msg.content = msg.content
+              .map(p => (p && p.type === "text" && typeof p.text === "string") ? p.text : "")
+              .join("");
+          }
         }
-      } catch { /* 非 JSON 就原样发 */ }
-    }
+      }
+      body = Buffer.from(JSON.stringify(j), "utf8");
+    } catch { /* 非 JSON 就原样发 */ }
   }
 
   try {
