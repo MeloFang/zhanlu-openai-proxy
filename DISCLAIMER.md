@@ -56,7 +56,7 @@
 
 - 本软件以 [MIT 许可证](LICENSE) 分发，你可以在遵守该许可证的前提下自由使用、修改、分发；
 - 但**免责声明不因分发而失效**，你分发时必须保留本文件；
-- 若任何权利人认为本项目侵犯其合法权益，请联系作者（GitHub: [@MeloFang](https://github.com/MeloFang)），作者将在核实后**立即停止分发并删除相关内容**。
+- 若任何权利人认为本项目侵犯其合法权益，请通过 [Issue](https://github.com/MeloFang/zhanlu-openai-proxy/issues) 或直接联系作者（GitHub: [@MeloFang](https://github.com/MeloFang)），作者将在核实后**立即停止分发并删除相关内容**。
 
 ## 9. 条款变更
 

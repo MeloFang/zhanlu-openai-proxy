@@ -23,7 +23,10 @@
 
 ## 报告问题
 
-仓库目前为私有。请直接联系作者（GitHub: [@MeloFang](https://github.com/MeloFang)）。
+仓库已公开，请直接提 [Issue](https://github.com/MeloFang/zhanlu-openai-proxy/issues)。
+
+**例外**：若涉及凭据泄露、可利用的安全缺陷，或你的报告里不得不包含真实域名与 key，
+**不要开公开 Issue**，请私下联系作者（GitHub: [@MeloFang](https://github.com/MeloFang)）。
 
 提问题时请附上：
 
