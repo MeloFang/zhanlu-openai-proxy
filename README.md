@@ -270,10 +270,14 @@ start.cmd              Windows 前台启动 / stop / status
 start.ps1              PowerShell 前台启动
 watchdog.cmd           看门狗（死循环重启）
 install-task.ps1       注册开机自启的常驻计划任务（S4U）
-README.md
-DISCLAIMER.md
-LICENSE
+README.md              本文件
+DISCLAIMER.md          免责声明（完整条款）
+LICENSE                MIT
+.gitattributes         换行符策略（.cmd/.ps1 锁 CRLF）
+.gitignore             排除日志与凭据
 ```
+
+> 运行时会额外生成 `run-<账号>.log`、`watchdog-<账号>.cmd`，均已被 `.gitignore` 排除。
 
 ## 许可
 
