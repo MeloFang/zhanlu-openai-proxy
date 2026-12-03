@@ -1,0 +1,23 @@
+# 换行符策略
+#
+# 为什么 .cmd/.ps1 用 -text 而不是 eol=crlf：
+#   eol=crlf 的语义是「仓库里存 LF，检出到工作区时转成 CRLF」。
+#   这样 git clone 出来能跑，但从 GitHub 下载 zip 拿到的是仓库原文 = LF，
+#   cmd.exe 解析 goto / if 块会出错。
+#   用 -text 关闭自动转换，让 CRLF 真实存进仓库，两条路径都对。
+
+* text=auto eol=lf
+
+*.cmd  -text
+*.bat  -text
+*.ps1  -text
+*.psm1 -text
+
+# 二进制，不做任何处理
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.zip  binary
+*.exe  binary

@@ -33,9 +33,39 @@
 
 1. 读湛卢存在本机的登录态 `~/.local/share/zhanlu/auth_zhanlu.json`
 2. 用同目录的 `.zhanlu-auth.key` 做 **AES-256-GCM** 解密（`cipherVersion=zhanlu-auth-v1`，`iv` / `tag` 在每条账号的 `metadata` 里），还原出明文 API key
-3. 请求原样透传到该账号自己的 `metadata.modelBaseUrl`
+3. 请求透传到该账号自己的 `metadata.modelBaseUrl`（只剥 `MODEL_PREFIX`、必要时降级 content 格式，其余不动）
 
 整个流程和湛卢客户端自己发请求的方式一致，只是把“客户端”换成了任何支持 OpenAI 协议的程序。
+
+---
+
+## content 格式自适应（为什么会“时不时 400”）
+
+同一个网关后面的模型**对 `messages[].content` 的形状要求不一致**，这是本项目最容易踩的坑：
+
+| 模型类型 | 例子 | 接受的 content |
+|---|---|---|
+| 多模态 | `moma/deepseek-v4.1-flash`、`moma/deepseek-latest-flash`、`moma/glm-5.3-flash`、`moma/qwen3.6-35b-a3b` | 必须是数组（要放 `image_url`），字符串也吃 |
+| 纯文本 | `moma/glm-5.3`、`moma/deepseek-v4-flash`、`moma/minimax-2.7` | **只认字符串**，任何数组段都报 400 |
+
+客户端（DSH、WorkBuddy 等）通常统一发标准数组格式，于是抽到纯文本模型时就会随机报：
+
+```json
+{"message":"上游返回 400","detail":"{\"error\":{\"message\":\"请求消息格式错误，请检查messages结构\"}}"}
+```
+
+所以代理做了**两段式转发**，不需要客户端区分模型：
+
+1. **第一次**：原样发。多模态模型直接拿到数组（含图片），一切正常。
+2. **仅当**上游回 `400` 且响应体含 `messages结构` 时，把 `messages` 里所有数组 content 拍平成字符串，**自动重发一次**。纯文本模型由此透明降级。
+
+判定条件是错误文本本身，不靠模型名猜——模型清单变了也不会误判。走重试时日志会打一行：
+
+```
+[zhanlu-proxy] 400 messages结构 -> 拍平 content 重试 @ moma/glm-5.3
+```
+
+**代价**：纯文本模型那一路会多一次往返，且图片内容在拍平时被丢弃（纯文本模型本来也看不了图）。要保住图片，就用多模态模型；需要看图却又必须用纯文本模型时，请客户端自己做图片转文字。
 
 ---
 
@@ -205,6 +235,9 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
 
 **`fetch failed ... ENOTFOUND <内网域名>`**
 内网账号的网关域名只能在业务网内解析。断开零信任/VPN 后这是**预期行为**：内网账号自动失效，公网账号（另一个实例）仍然可用。
+
+**`上游返回 400`，detail 里是 `请检查messages结构`**
+目标模型是纯文本模型，不吃数组 content。代理已内置自动拍平重试（见上文「content 格式自适应」），正常情况下你**不该看到**这个错误。若仍出现，说明拍平后依然不合规（例如某条 `content` 里只有图片没有文字，拍平后会变成空字符串），检查请求里是否存在空内容的消息。
 
 **`上游返回 403` 或 `/models` 拿不到清单**
 部分内网网关不开放 `/models`，只开放对话接口。代理会自动回退到 `MODEL_FALLBACK` 内置清单，不影响对话。
