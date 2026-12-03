@@ -1,0 +1,20 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+# Windows 脚本必须是 CRLF，否则 cmd.exe 解析 goto / if 块会出错
+[*.{cmd,bat,ps1,psm1}]
+end_of_line = crlf
+
+# Markdown 的行尾双空格是有意义的换行符，不要裁掉
+[*.md]
+trim_trailing_whitespace = false
+
+[*.json]
+indent_size = 2

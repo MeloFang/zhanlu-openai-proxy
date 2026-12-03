@@ -1,0 +1,39 @@
+{
+  "name": "zhanlu-openai-proxy",
+  "version": "1.0.0",
+  "description": "把湛卢(Zhanlu)客户端登录态里的模型反代成本机 OpenAI 兼容接口，供 DSH / WorkBuddy / Cherry Studio / ChatBox 等任意客户端使用",
+  "type": "module",
+  "main": "index.mjs",
+  "bin": {
+    "zhanlu-openai-proxy": "./index.mjs"
+  },
+  "scripts": {
+    "start": "node index.mjs",
+    "accounts": "node index.mjs --accounts",
+    "help": "node index.mjs --help",
+    "check": "node --check index.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "openai",
+    "openai-compatible",
+    "proxy",
+    "reverse-proxy",
+    "zhanlu",
+    "llm",
+    "local-proxy",
+    "dsh",
+    "workbuddy"
+  ],
+  "author": "MeloFang",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MeloFang/zhanlu-openai-proxy.git"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}
