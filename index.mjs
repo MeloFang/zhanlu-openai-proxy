@@ -262,12 +262,44 @@ function loadAccount(name) {
 // 没有任何线索。改为照常监听，把错误通过 /health 和 503 暴露出来。
 let ctx = null;
 let initError = null;
-try {
-  ctx = loadAccount(ACCOUNT);
-} catch (e) {
-  initError = e.message;
-  console.error("[zhanlu-proxy] 初始化失败：", e.message);
-  console.error("[zhanlu-proxy] 服务仍会监听，/health 会显示该错误，便于排查。");
+let authMtime = 0;   // 最近一次尝试加载时凭据文件的 mtime
+let lastLoadAt = 0;  // 最近一次尝试加载的时间（失败也想隔一会儿再试）
+
+function reloadAuth(reason) {
+  lastLoadAt = Date.now();
+  try { authMtime = fs.statSync(AUTH_FILE).mtimeMs; } catch { /* 文件不在，交给 loadAccount 报错 */ }
+  try {
+    ctx = loadAccount(ACCOUNT);
+    const recovered = initError !== null;
+    initError = null;
+    console.log(`[zhanlu-proxy] 凭据已加载${reason ? "（" + reason + "）" : ""}` +
+      (recovered ? " —— 之前不可用，现在恢复" : ""));
+    return true;
+  } catch (e) {
+    initError = e.message;
+    console.error(`[zhanlu-proxy] 凭据不可用：${e.message}`);
+    return false;
+  }
+}
+
+reloadAuth("");
+if (initError) {
+  console.error("[zhanlu-proxy] 服务仍会监听，/health 会显示原因。在湛卢重新登录后会**自动**恢复，无需重启。");
+}
+
+// 湛卢重新登录会改写 auth_zhanlu.json。发现 mtime 变化就重载，
+// 否则用户必须重启代理才能读到新凭据（原来的行为）。
+// 另外失败状态下每 30 秒也重试一次，兜住 mtime 判断不到的情况。
+function refreshAuthIfChanged() {
+  let m = null;
+  try { m = fs.statSync(AUTH_FILE).mtimeMs; } catch { /* 读不到就跳过 */ }
+  if (m !== null && m !== authMtime) {
+    reloadAuth("凭据文件已更新");
+    return;
+  }
+  if (initError && Date.now() - lastLoadAt > 30_000) {
+    reloadAuth("重试");
+  }
 }
 
 // ---------- 模型名映射 ----------
@@ -290,6 +322,7 @@ function authed(req) {
 // ---------- 路由 ----------
 
 async function route(req, res) {
+  refreshAuthIfChanged(); // 湛卢重新登录后凭据文件会变，这里先重载再处理，省去手动重启
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
   const p = url.pathname;
 
@@ -499,7 +532,7 @@ server.listen(PORT, HOST, () => {
   console.log(`[zhanlu-proxy] 账号=${ACCOUNT}  本地 OpenAI 口=http://127.0.0.1:${PORT}/v1`);
   if (initError) {
     console.log(`[zhanlu-proxy] 状态=未就绪  原因=${initError}`);
-    console.log("[zhanlu-proxy] 端口已监听，但所有模型请求会返回 503。先跑 --diag 排查。");
+    console.log("[zhanlu-proxy] 端口已监听，模型请求会返回 503。去湛卢客户端重新登录后会自动恢复，无需重启。");
     return;
   }
   console.log(`[zhanlu-proxy] 上游=${ctx.modelBaseUrl}`);
