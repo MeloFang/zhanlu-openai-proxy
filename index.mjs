@@ -29,6 +29,11 @@ const AUTH_DIR = process.env.ZHANLU_AUTH_DIR || path.join(HOME, ".local", "share
 const AUTH_FILE = path.join(AUTH_DIR, "auth_zhanlu.json");
 const KEY_FILE = path.join(AUTH_DIR, ".zhanlu-auth.key");
 
+// 湛卢凭据的两个加密域（来自客户端源码 out/main.js 的常量）：
+//   zhanlu-auth-v1       → account.key 的 cipherVersion，无 AAD
+//   zhanlu-credential-v1 → metadata.profileCipher 的 cipherVersion，AAD 固定为 zhanlu-profile-v2
+const PROFILE_AAD = "zhanlu-profile-v2";
+
 const ACCOUNT = (process.env.ACCOUNT || "lingji").trim();
 const PORT = Number(process.env.PORT || 8788);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -58,6 +63,7 @@ if (argv.includes("--help") || argv.includes("-h")) {
 用法:
   node index.mjs                 启动代理（默认账号 lingji，端口 8788）
   node index.mjs --accounts      列出湛卢登录态里有哪些账号
+  node index.mjs --diag          诊断各账号的凭据形态、能否转发、token 到期时间
   node index.mjs --help          显示本帮助
 
 环境变量:
@@ -87,9 +93,54 @@ if (argv.includes("--accounts")) {
     console.log("可用账号：");
     for (const [name, a] of accs) {
       const m = a.metadata || {};
-      const flags = [m.loginType, m.organization, m.team].filter(Boolean).join(" / ");
-      console.log(`  ${name.padEnd(10)} ${a.active ? "[active]" : "        "} ${m.userName || ""} ${flags ? "— " + flags : ""}`);
-      console.log(`${" ".repeat(13)}上游 ${m.modelBaseUrl || "(未记录)"}`);
+      const prof = decodeProfile(m) || {};
+      const flags = [prof.loginType || m.loginType, prof.organization, prof.team].filter(Boolean).join(" / ");
+      const typeTag = a.type === "zhanlu_session" ? "session" : (a.type || "?");
+      console.log(`  ${name.padEnd(10)} ${a.active ? "[active]" : "[      ]"} ${String(typeTag).padEnd(8)} ${prof.userName || ""} ${flags ? "— " + flags : ""}`);
+      console.log(`${" ".repeat(13)}上游 ${prof.modelBaseUrl || prof.mobileModelBaseUrl || m.modelBaseUrl || "(未记录)"}`);
+    }
+  } catch (e) {
+    console.error(e.message);
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+// 诊断：逐账号打印凭据形态、能否用于转发、token 到期时间。
+// 排查「连不上 / 401 / 没有 modelBaseUrl」时先跑这个。
+if (argv.includes("--diag")) {
+  try {
+    const d = readAuthFile();
+    const names = Object.keys(d.accounts || {});
+    if (!names.length) { console.log("登录态里没有任何账号"); process.exit(0); }
+    for (const name of names) {
+      const a = d.accounts[name];
+      const m = a.metadata || {};
+      console.log(`\n=== ${name} ===`);
+      console.log("type        :", a.type || "(未标注)", "| active:", a.active);
+      console.log("metadata 键 :", Object.keys(m).join(", "));
+      const prof = decodeProfile(m);
+      if (prof) {
+        console.log("profile 键  :", Object.keys(prof).join(", "));
+        console.log("modelBaseUrl:", prof.modelBaseUrl || prof.mobileModelBaseUrl || "(无)");
+        console.log("用户         :", prof.userName || "(无)", "|", [prof.organization, prof.team].filter(Boolean).join(" / ") || "(无组织)");
+      } else {
+        console.log("profile     : 无 profileCipher 或解不开（旧版格式）");
+        console.log("modelBaseUrl:", m.modelBaseUrl || "(无)");
+      }
+      try {
+        const c = loadAccount(name);
+        console.log("凭据模式    :", c.authMode);
+        console.log("凭据掩码    :", c.apiKey.slice(0, 8) + "…" + c.apiKey.slice(-4), `(len=${c.apiKey.length})`);
+        if (c.tokenExp) {
+          const left = Math.round((c.tokenExp - Date.now()) / 1000);
+          const human = left > 0 ? `还剩 ${Math.floor(left / 60)} 分钟` : `已过期 ${Math.floor(-left / 60)} 分钟`;
+          console.log("凭据到期    :", new Date(c.tokenExp).toLocaleString("zh-CN"), `(${human})`);
+        }
+        console.log("结论        : 可以用于转发");
+      } catch (e) {
+        console.log("结论        : 不可用 —", e.message);
+      }
     }
   } catch (e) {
     console.error(e.message);
@@ -100,24 +151,63 @@ if (argv.includes("--accounts")) {
 
 // ---------- 凭证解密 ----------
 
-function decodeKey(acc) {
-  // cipherVersion=zhanlu-auth-v1 → AES-256-GCM
-  // key 来自 .zhanlu-auth.key（32 字节原始密钥；长度不符时退化为 sha256 派生）
-  // iv / tag 存在该账号 metadata 里（base64）
+// 主密钥：.zhanlu-auth.key，必须是 32 字节原始密钥（湛卢 getMasterKey 强制长度校验，
+// 不符时客户端自己就会抛 "Invalid Zhanlu credential master key"，这里兼容性地退化为 sha256）
+function masterKey() {
   const rawKey = fs.readFileSync(KEY_FILE);
-  const key = rawKey.length === 32 ? rawKey : crypto.createHash("sha256").update(rawKey).digest();
-  const ct = Buffer.from(acc.key, "base64");
-  const meta = acc.metadata || {};
+  return rawKey.length === 32 ? rawKey : crypto.createHash("sha256").update(rawKey).digest();
+}
 
-  let iv = Buffer.from(meta.iv || "", "base64");
+function gcmDecrypt(ctB64, ivB64, tagB64, aad) {
+  const ct = Buffer.from(ctB64 || "", "base64");
+  let iv = Buffer.from(ivB64 || "", "base64");
   if (iv.length !== 12) iv = iv.subarray(0, 12);
-  const tag = Buffer.from(meta.tag || "", "base64");
-
-  const d = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  const tag = Buffer.from(tagB64 || "", "base64");
+  const d = crypto.createDecipheriv("aes-256-gcm", masterKey(), iv);
+  if (aad) d.setAAD(Buffer.from(aad));
   d.setAuthTag(tag);
   return Buffer.concat([d.update(ct), d.final()]).toString("utf8");
 }
 
+// zhanlu-auth-v1：account.key 用 metadata.iv / metadata.tag 解密，无 AAD
+function decodeKey(acc) {
+  const meta = acc.metadata || {};
+  return gcmDecrypt(acc.key, meta.iv, meta.tag, null);
+}
+
+// zhanlu-credential-v1：metadata.profileCipher 是一个 JSON **字符串**，形如
+//   {"cipherVersion":"zhanlu-credential-v1","iv":"...","tag":"...","data":"..."}
+// 它自带 iv/tag，与 metadata.iv/tag 无关；解密必须带 AAD "zhanlu-profile-v2"，
+// 否则会报 "Unsupported state or unable to authenticate data"。
+// 解出来是账号档案：modelBaseUrl、userName、organization、lingjiAccessToken 等。
+// 湛卢 2026-12-07 起把原先散在 metadata 里的明文字段全挪进了这里。
+function decodeProfile(meta) {
+  if (!meta) return null;
+  const raw = meta.profileCipher;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let outer;
+  try { outer = JSON.parse(raw); } catch { return null; }
+  if (!outer || outer.cipherVersion !== "zhanlu-credential-v1") return null;
+  try {
+    return JSON.parse(gcmDecrypt(outer.data, outer.iv, outer.tag, PROFILE_AAD));
+  } catch (e) {
+    console.error(`[zhanlu-proxy] profileCipher 解密失败：${e.message}（客户端升级过？）`);
+    return null;
+  }
+}
+
+function jwtExp(token) {
+  try {
+    const p = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"));
+    return typeof p.exp === "number" ? p.exp * 1000 : null;
+  } catch { return null; }
+}
+
+// 湛卢现在有两种账号形态，取凭据的方式不同：
+//   type=api            → key 是加密的 API key（公网 ecloud 走这条，尚未改版）
+//   type=zhanlu_session → key 只是会话 id，真正能当 Bearer 的是 profile.lingjiAccessToken（moss JWT）
+// 客户端已废弃「个人 API key」（配置项 idePersonalKeyBaseUrl 标注 Retired），
+// 内网 lingji 因此整体转向会话模式。
 function loadAccount(name) {
   if (!fs.existsSync(KEY_FILE)) {
     throw new Error(`找不到 ${KEY_FILE}：请先安装湛卢并在客户端里登录一次`);
@@ -127,20 +217,57 @@ function loadAccount(name) {
   if (!acc) {
     throw new Error(`auth_zhanlu.json 里没有账号 "${name}"（可用：${Object.keys(d.accounts || {}).join(", ")}）`);
   }
-  const apiKey = decodeKey(acc);
-  return { apiKey, modelBaseUrl: (acc.metadata || {}).modelBaseUrl, meta: acc.metadata || {} };
+
+  const meta = acc.metadata || {};
+  const profile = decodeProfile(meta) || {};
+  const modelBaseUrl = profile.modelBaseUrl || profile.mobileModelBaseUrl || meta.modelBaseUrl;
+
+  let apiKey = null, authMode = null, tokenExp = null;
+
+  if (acc.type === "zhanlu_session") {
+    const t = String(profile.lingjiAccessToken || "").trim();
+    if (!t) {
+      throw new Error(`账号 "${name}" 是会话模式但 profile 里没有 lingjiAccessToken，请在湛卢客户端重新登录`);
+    }
+    apiKey = t;
+    authMode = "session-token";
+    tokenExp = jwtExp(t) || (profile.lingjiExpireAt ? Number(profile.lingjiExpireAt) : null);
+  } else {
+    const k = acc.key ? decodeKey(acc).trim() : "";
+    if (!k) throw new Error(`账号 "${name}" 的 key 为空，请在湛卢客户端重新登录`);
+    if (/reauth/i.test(k)) {
+      throw new Error(`账号 "${name}" 的凭据已失效（上游标记 "${k}"），请打开湛卢客户端重新登录该账号`);
+    }
+    apiKey = k;
+    authMode = "api-key";
+  }
+
+  if (!modelBaseUrl) {
+    throw new Error(`账号 "${name}" 解不出 modelBaseUrl（metadata 与 profileCipher 都没有），凭据格式可能又变了`);
+  }
+
+  return {
+    apiKey,
+    modelBaseUrl,
+    profile,
+    meta,
+    authMode,
+    tokenExp,
+    accountType: acc.type || "(未标注)",
+    active: acc.active !== false,
+  };
 }
 
-let ctx;
+// 初始化失败不再 exit：否则看门狗会每 3 秒把它拉起、日志刷屏，而客户端只看到「连不上」
+// 没有任何线索。改为照常监听，把错误通过 /health 和 503 暴露出来。
+let ctx = null;
+let initError = null;
 try {
   ctx = loadAccount(ACCOUNT);
 } catch (e) {
+  initError = e.message;
   console.error("[zhanlu-proxy] 初始化失败：", e.message);
-  process.exit(1);
-}
-if (!ctx.modelBaseUrl) {
-  console.error(`[zhanlu-proxy] 账号 "${ACCOUNT}" 没有 modelBaseUrl，无法转发`);
-  process.exit(1);
+  console.error("[zhanlu-proxy] 服务仍会监听，/health 会显示该错误，便于排查。");
 }
 
 // ---------- 模型名映射 ----------
@@ -167,15 +294,36 @@ async function route(req, res) {
   const p = url.pathname;
 
   if (req.method === "GET" && (p === "/health" || p === "/")) {
+    if (initError) {
+      res.writeHead(503, { "content-type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({
+        ok: false,
+        account: ACCOUNT,
+        error: initError,
+        hint: "跑 node index.mjs --diag 看详细原因；多为凭据失效或湛卢客户端升级导致格式变化",
+        uptimeSec: Math.round((Date.now() - START_AT) / 1000),
+      }));
+    }
     res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+    const tokenLeftSec = ctx.tokenExp ? Math.round((ctx.tokenExp - Date.now()) / 1000) : null;
     return res.end(JSON.stringify({
       ok: true,
       account: ACCOUNT,
+      accountType: ctx.accountType,
+      authMode: ctx.authMode,
       modelBaseUrl: ctx.modelBaseUrl,
       apiKeyMask: ctx.apiKey.slice(0, 6) + "…" + ctx.apiKey.slice(-2),
+      tokenExpiresInSec: tokenLeftSec,
+      tokenExpired: tokenLeftSec !== null && tokenLeftSec <= 0,
       proxyAuth: PROXY_API_KEY ? "bearer" : "loopback-free",
       modelPrefix: MODEL_PREFIX || null,
       uptimeSec: Math.round((Date.now() - START_AT) / 1000),
+    }));
+  }
+  if (initError) {
+    res.writeHead(503, { "content-type": "application/json; charset=utf-8" });
+    return res.end(JSON.stringify({
+      error: { message: `代理未就绪：${initError}` },
     }));
   }
   if (p === "/v1/models" || p === "/models") return listModels(req, res);
@@ -185,30 +333,42 @@ async function route(req, res) {
   res.end(JSON.stringify({ error: { message: `not found: ${p}` } }));
 }
 
+let modelsCache = { at: 0, body: null }; // 上游不可达时避免每次调用都干等超时
+
 async function listModels(req, res) {
   if (!authed(req)) {
     res.writeHead(401, { "content-type": "application/json" });
     return res.end(JSON.stringify({ error: { message: "unauthorized" } }));
   }
+  if (modelsCache.body && Date.now() - modelsCache.at < 60_000) {
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+    return res.end(modelsCache.body);
+  }
   try {
     const r = await fetch(ctx.modelBaseUrl + MODELS_PATH, {
       headers: { authorization: `Bearer ${ctx.apiKey}`, accept: "application/json" },
+      // 上游连不通时快速失败：不设超时会让客户端一进来就卡住（fetch 默认永不超时）
+      signal: AbortSignal.timeout(5000),
     });
     if (r.ok) {
       const body = await r.json();
       if (Array.isArray(body && body.data)) {
         body.data = body.data.map(m => ({ ...m, id: withPrefix(m.id) }));
+        const txt = JSON.stringify(body);
+        modelsCache = { at: Date.now(), body: txt };
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-        return res.end(JSON.stringify(body));
+        return res.end(txt);
       }
     }
   } catch { /* 上游不给清单就走兜底 */ }
 
-  res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify({
+  const txt = JSON.stringify({
     object: "list",
     data: MODEL_FALLBACK.map(id => ({ id: withPrefix(id), object: "model", owned_by: "zhanlu" })),
-  }));
+  });
+  modelsCache = { at: Date.now(), body: txt };
+  res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+  res.end(txt);
 }
 
 async function forward(req, res, upstream, method) {
@@ -337,8 +497,18 @@ server.on("error", (e) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`[zhanlu-proxy] 账号=${ACCOUNT}  本地 OpenAI 口=http://127.0.0.1:${PORT}/v1`);
+  if (initError) {
+    console.log(`[zhanlu-proxy] 状态=未就绪  原因=${initError}`);
+    console.log("[zhanlu-proxy] 端口已监听，但所有模型请求会返回 503。先跑 --diag 排查。");
+    return;
+  }
   console.log(`[zhanlu-proxy] 上游=${ctx.modelBaseUrl}`);
+  console.log(`[zhanlu-proxy] 账号类型=${ctx.accountType}  凭据模式=${ctx.authMode}`);
   console.log(`[zhanlu-proxy] 明文 key=${ctx.apiKey.slice(0, 6)}…${ctx.apiKey.slice(-2)}（仅在本机内存，不落盘不外传）`);
+  if (ctx.tokenExp) {
+    const left = Math.round((ctx.tokenExp - Date.now()) / 1000);
+    console.log(`[zhanlu-proxy] 凭据到期=${new Date(ctx.tokenExp).toLocaleString("zh-CN")}（${left > 0 ? `还剩 ${Math.floor(left / 60)} 分钟` : "已过期，请重新登录"}）`);
+  }
   if (MODEL_PREFIX) console.log(`[zhanlu-proxy] 模型名前缀=${MODEL_PREFIX}/（客户端写 ${MODEL_PREFIX}/<模型名>）`);
   if (PROXY_API_KEY) console.log("[zhanlu-proxy] 已开启 Bearer 校验");
 });

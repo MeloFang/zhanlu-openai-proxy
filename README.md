@@ -43,10 +43,47 @@
 ```
 
 1. 读湛卢存在本机的登录态 `~/.local/share/zhanlu/auth_zhanlu.json`
-2. 用同目录的 `.zhanlu-auth.key` 做 **AES-256-GCM** 解密（`cipherVersion=zhanlu-auth-v1`，`iv` / `tag` 在每条账号的 `metadata` 里），还原出明文 API key
-3. 请求透传到该账号自己的 `metadata.modelBaseUrl`（只剥 `MODEL_PREFIX`、必要时降级 content 格式，其余不动）
+2. 用同目录的 `.zhanlu-auth.key`（32 字节主密钥）做 **AES-256-GCM** 解密，还原出上游凭据与上游地址
+3. 请求透传到该账号的 `modelBaseUrl`（只剥 `MODEL_PREFIX`、必要时降级 content 格式，其余不动）
 
 整个流程和湛卢客户端自己发请求的方式一致，只是把“客户端”换成了任何支持 OpenAI 协议的程序。
+
+### 凭据有两层加密，且会随客户端版本变化
+
+这是本项目最容易因为客户端升级而失效的地方。当前（湛卢 2026-12 版）的结构：
+
+| 字段 | cipherVersion | 解密参数 | AAD | 解出什么 |
+|---|---|---|---|---|
+| `accounts.<名>.key` | `zhanlu-auth-v1` | `metadata.iv` / `metadata.tag` | 无 | 上游凭据（API key 或会话标记） |
+| `metadata.profileCipher` | `zhanlu-credential-v1` | **自带** `iv` / `tag`（与 metadata 那组无关） | **`zhanlu-profile-v2`** | 账号档案：`modelBaseUrl`、`userName`、`lingjiAccessToken` 等 |
+
+两个坑：
+
+- `profileCipher` 是一个 **JSON 字符串**而不是裸密文，要先 `JSON.parse` 再取它自己的 `data` / `iv` / `tag`；
+- 解它**必须** `setAAD("zhanlu-profile-v2")`，否则 GCM 校验失败，报 `Unsupported state or unable to authenticate data`。
+
+更早的版本把 `modelBaseUrl`、`userName` 等直接明文放在 `metadata` 里，代码对此保留兼容（`profile` 解不出时回落到 `metadata`）。
+
+### 两种账号形态
+
+| `accounts.<名>.type` | 含义 | 拿什么当 `Authorization: Bearer` |
+|---|---|---|
+| `api` | 传统 API key 模式（公网 `ecloud` 仍走这条） | `key` 解密出的明文 key |
+| `zhanlu_session` | 会话模式（内网 `lingji` 已切换） | `profile.lingjiAccessToken`（moss JWT，有 `exp`） |
+
+湛卢客户端已废弃「个人 API key」（其配置项 `idePersonalKeyBaseUrl` 标注为 `Retired`），内网账号因此整体转向会话模式。会话 token 有效期通常只有数小时，过期后需在湛卢客户端重新登录，代理会在 `/health` 里报 `tokenExpired: true`。
+
+> 若某账号 `key` 解出来是 `reauthentication-required`，说明该账号在湛卢里已掉登录，必须重新登录，代理无法代劳。
+
+### 初始化失败不会让端口消失
+
+早期版本一旦解不出 `modelBaseUrl` 就 `exit(1)`，结果是：计划任务反复重启、端口始终不监听，而客户端只看到「连接失败」，毫无线索。
+
+现在改为**照常监听**：
+
+- `/health` 返回 **503** 并带上具体原因与 `hint`；
+- 其余接口返回 503 + `代理未就绪：<原因>`；
+- 排查用 `node index.mjs --diag`，它逐账号打印凭据形态、能否转发、token 到期时间。
 
 ---
 
@@ -88,6 +125,9 @@ node --version
 
 # 2) 看看登录态里有哪些账号
 node index.mjs --accounts
+
+# 2.5) 出问题时先跑这个：凭据形态、能否转发、token 还剩多久
+node index.mjs --diag
 
 # 3) 启动（默认账号 lingji、端口 8788）
 node index.mjs
@@ -254,7 +294,16 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
 部分内网网关不开放 `/models`，只开放对话接口。代理会自动回退到 `MODEL_FALLBACK` 内置清单，不影响对话。
 
 **`上游返回 401`**
-key 过期了。湛卢重新登录一次，然后重启本代理（凭据是启动时读的）。
+凭据失效了。先用 `node index.mjs --diag` 看是哪种情况：
+
+- 显示「凭据到期（已过期）」→ 会话 token 过期，到湛卢客户端重新登录该账号，然后重启本代理（凭据是启动时读的）；
+- 显示「凭据已失效（上游标记 `reauthentication-required`）」→ 该账号在湛卢里掉登录了，必须重新登录，代理无法代劳。
+
+**`/health` 返回 503，提示「解不出 modelBaseUrl」或「profileCipher 解密失败」**
+湛卢客户端升级改变了凭据加密格式。先跑 `--diag` 确认现象，再看「凭据有两层加密」一节——多半是新增了一层或改了 AAD。这种情况需要改代理代码，属已知的兼容性风险。
+
+**`/health` 正常，但所有请求卡住十秒后报 Connect Timeout**
+上游网关连不上。内网账号（`lingji`）的域名只能在业务网/零信任接入后解析和访问；公网账号走另一个实例。
 
 **客户端报连接失败，但 `/health` 是好的**
 多半是 `localhost` 被解析成 IPv6 `::1`，而服务只监听了 IPv4。本代理已同时监听 `127.0.0.1` 与 `::1`，如果仍失败，客户端里直接写 `127.0.0.1` 而不要写 `localhost`。

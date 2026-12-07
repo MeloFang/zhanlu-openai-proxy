@@ -13,6 +13,47 @@
 
 ---
 
+## [1.1.0] - 2026-12-07
+
+适配湛卢客户端 2026-12 版凭据格式变更。上一个版本在此更新后会直接不可用。
+
+### 新增
+
+- **`metadata.profileCipher` 解密**：客户端把原先明文放在 `metadata` 里的账号信息（`modelBaseUrl`、
+  `userName`、`organization`、`lingjiAccessToken` 等）整体加密进该字段。
+  它是 JSON 字符串包裹的 `{cipherVersion:"zhanlu-credential-v1", iv, tag, data}`，
+  自带 iv/tag，且解密必须 `setAAD("zhanlu-profile-v2")`。旧格式仍兼容（解不出时回落 `metadata`）。
+- **会话模式账号（`type=zhanlu_session`）**：`key` 只是会话 id，改取 `profile.lingjiAccessToken`
+  （moss JWT）作为 Bearer。客户端已废弃个人 API key（配置项 `idePersonalKeyBaseUrl` 标 Retired），
+  内网 lingji 由此转向会话模式。
+- **`--diag` 命令**：逐账号打印 `type`、metadata/profile 字段、`modelBaseUrl`、凭据模式、
+  掩码、token 到期时间与可用性结论。
+- `/health` 扩充：`accountType`、`authMode`、`tokenExpiresInSec`、`tokenExpired`。
+
+### 修复
+
+- **初始化失败导致端口彻底不监听**：旧逻辑解不出 `modelBaseUrl` 就 `exit(1)`，配合看门狗形成
+  「每 3 秒重启、日志刷屏、端口永远没有、客户端只看到连接失败」的死循环。
+  现在照常监听：`/health` 返回 503 并给出具体原因，其余接口返回 503 + `代理未就绪：<原因>`。
+- **上游不可达时 `/v1/models` 挂死**：`fetch` 默认无超时，客户端一进来就卡住。
+  已加 5 秒超时 + 60 秒结果缓存（含兜底清单），首次最多等 5 秒，之后秒回。
+- 账号 `key` 解出 `reauthentication-required` 时给出明确提示，而不是当成 key 直接发上游。
+
+### 变更
+
+- `--accounts` 改为从解密后的 profile 读用户名/组织/上游地址，并标注账号形态（`session` / `api`）。
+- 主密钥读取抽成 `masterKey()`，`decodeKey` / `decodeProfile` 共用。
+
+### 已知限制
+
+- **`lingjiAccessToken` 能否直接被 aigateway 接受尚未验证**：需要业务网/零信任环境实测。
+  若返回 401，说明上游要求用会话 id 换取网关 token，还需再补一步交换流程。
+- 会话 token 有效期通常数小时（`exp` 可从 JWT 读出），**过期后不会自动刷新**，
+  需在湛卢客户端重新登录。`lingjiRefreshToken` 已在 profile 里，但刷新接口未实现。
+- 公网 `ecloud` 账号若 `key` 解出 `reauthentication-required`，必须在客户端重新登录。
+
+---
+
 ## [1.0.0] - 2026-12-03
 
 首个稳定版本。核心能力（反代、常驻、多实例）与各客户端配置均已可用。

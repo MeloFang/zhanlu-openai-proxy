@@ -1,6 +1,6 @@
 {
   "name": "zhanlu-openai-proxy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "把湛卢(Zhanlu)客户端登录态里的模型反代成本机 OpenAI 兼容接口，供 DSH / WorkBuddy / Cherry Studio / ChatBox 等任意客户端使用",
   "type": "module",
   "main": "index.mjs",
