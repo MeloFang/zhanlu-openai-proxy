@@ -23,6 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 
 const HOME = os.homedir();
 const AUTH_DIR = process.env.ZHANLU_AUTH_DIR || path.join(HOME, ".local", "share", "zhanlu");
@@ -53,6 +54,241 @@ const MODEL_FALLBACK = (process.env.MODEL_FALLBACK ??
   .split(",").map(s => s.trim()).filter(Boolean);
 
 const START_AT = Date.now();
+
+// ---------- 企业根证书 ----------
+// 湛卢客户端自带一份「CMCA Internal Root CA_2048」（中国移动内部根 CA），
+// 它不在 Windows 系统证书库里，所以 Node 直接请求内网网关会报
+// "unable to verify the first certificate"。客户端自己就是用这份 PEM 的。
+// 这里把这份证书并入默认信任链——是「信任该 CA」，不是关掉 TLS 校验。
+const CA_BUNDLE_CANDIDATES = [
+  process.env.ZHANLU_CA_BUNDLE,
+  "C:\\Program Files\\Zhanlu\\resources\\app\\zhanlu-agent\\resources\\cmcc-internal-ca-bundle.pem",
+  path.join(process.env.ProgramFiles || "C:\\Program Files", "Zhanlu", "resources", "app", "zhanlu-agent", "resources", "cmcc-internal-ca-bundle.pem"),
+  process.env.NODE_EXTRA_CA_CERTS,
+].filter(Boolean);
+
+function installExtraCAs() {
+  if (typeof tls.setDefaultCACertificates !== "function") return;
+  const pems = [];
+  for (const f of CA_BUNDLE_CANDIDATES) {
+    try {
+      if (fs.existsSync(f)) pems.push(fs.readFileSync(f, "utf8"));
+    } catch { /* 读不到就跳过 */ }
+  }
+  const extra = (pems.join("\n").match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || []);
+  if (!extra.length) return;
+  try {
+    const base = tls.getCACertificates("default");
+    let system = [];
+    try { system = tls.getCACertificates("system"); } catch { /* 旧版 Node 没有 */ }
+    tls.setDefaultCACertificates([...base, ...system, ...extra]);
+    console.log(`[zhanlu-proxy] 已并入企业根证书 ${extra.length} 张（湛卢内置 CA，内网 HTTPS 用它验签）`);
+  } catch (e) {
+    console.error(`[zhanlu-proxy] 并入企业根证书失败：${e.message}`);
+  }
+}
+
+installExtraCAs();
+
+// ---------- DPoP（设备签名认证）----------
+// 湛卢客户端请求网关时不用 API key，而是 DPoP（RFC 9449）：
+//   ① 用会话 refreshToken 换短期 accessToken：POST <cloudBaseUrl>/api/client-auth/refresh
+//   ② 每次请求现签一个 DPoP proof（ES256，用 .zhanlu-device.json 里的 EC P-256 设备私钥）
+//   ③ 请求头：Authorization: DPoP <token> + DPoP: <proof> + X-ZL-Credential-ID: <gateway.id>
+// 这条通道拿到的是账号完整授权（glm-5.3 等全都能用），而遗留的 IDE 个人密钥只绑一个模型。
+const DEVICE_FILE = path.join(AUTH_DIR, ".zhanlu-device.json");
+const COMPUTER_ID_FILE = path.join(
+  process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "Zhanlu", "computer-id");
+
+const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+const htuOf = (u) => { const x = new URL(u); x.search = ""; x.hash = ""; return x.href; };
+
+let DEVICE = null;      // { priv, pubJwk }
+let deviceError = null;
+
+function loadDevice() {
+  if (DEVICE || deviceError) return DEVICE;
+  try {
+    if (!fs.existsSync(DEVICE_FILE)) throw new Error(`找不到 ${DEVICE_FILE}：湛卢还没生成过设备密钥`);
+    const box = JSON.parse(fs.readFileSync(DEVICE_FILE, "utf8"));
+    if (box.cipherVersion && box.cipherVersion !== "zhanlu-credential-v1") {
+      throw new Error(`设备密钥 cipherVersion=${box.cipherVersion}，不是预期格式`);
+    }
+    const jwk = JSON.parse(gcmDecrypt(box.data, box.iv, box.tag, "zhanlu-device-v1"));
+    DEVICE = {
+      priv: crypto.createPrivateKey({ key: jwk, format: "jwk" }),
+      pubJwk: { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
+    };
+    return DEVICE;
+  } catch (e) {
+    deviceError = e.message;
+    console.error(`[zhanlu-proxy] 设备密钥不可用：${e.message}（DPoP 通道关闭）`);
+    return null;
+  }
+}
+
+function dpopProof(method, url, accessToken, computerId) {
+  const d = loadDevice();
+  if (!d) throw new Error(deviceError || "设备密钥不可用");
+  const payload = {
+    ...(computerId ? { zl_computer_id: computerId } : {}),
+    htm: method.toUpperCase(),
+    htu: htuOf(url),
+    iat: Math.floor(Date.now() / 1000),
+    jti: crypto.randomUUID(),
+    ...(accessToken ? { ath: crypto.createHash("sha256").update(accessToken).digest("base64url") } : {}),
+  };
+  const input = `${b64u({ alg: "ES256", typ: "dpop+jwt", jwk: d.pubJwk })}.${b64u(payload)}`;
+  const sig = crypto.sign("sha256", Buffer.from(input), { key: d.priv, dsaEncoding: "ieee-p1363" }).toString("base64url");
+  return `${input}.${sig}`;
+}
+
+function computerId() {
+  try {
+    const v = fs.readFileSync(COMPUTER_ID_FILE, "utf8").trim();
+    return /^[0-9a-f-]{36}$/i.test(v) ? v : undefined;
+  } catch { return undefined; }
+}
+
+// 访问令牌缓存：sessionId -> { token, exp, refreshToken }
+const tokenCache = new Map();
+// 换 token 会「轮换」refreshToken（旧的立刻作废），所以要把新的存下来，
+// 并且回写到 auth_zhanlu.json —— 否则代理换了之后，客户端下次刷新就会被判
+// INVALID_REFRESH_TOKEN，逼用户重新登录。
+const DPOP_CACHE_FILE = path.join(AUTH_DIR, `.zhanlu-proxy-dpop-${ACCOUNT}.json`);
+
+function readDpopCache() {
+  try { return JSON.parse(fs.readFileSync(DPOP_CACHE_FILE, "utf8")); } catch { return null; }
+}
+function writeDpopCache(rec) {
+  try {
+    fs.writeFileSync(DPOP_CACHE_FILE, JSON.stringify(rec, null, 2), { mode: 0o600 });
+  } catch { /* 写不进就只在内存里 */ }
+}
+
+function gcmEncrypt(plain, aad) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv("aes-256-gcm", masterKey(), iv);
+  if (aad) c.setAAD(Buffer.from(aad));
+  const data = Buffer.concat([c.update(Buffer.from(plain, "utf8")), c.final()]);
+  return { data: data.toString("base64"), iv: iv.toString("base64"), tag: c.getAuthTag().toString("base64") };
+}
+
+// 把轮换后的 refreshToken 写回湛卢的凭据文件，让客户端和代理共用同一条链
+let authBackedUp = false;
+function writeBackRefreshToken(name, newToken, expMs) {
+  if (process.env.ZHANLU_NO_WRITEBACK === "1") return;
+  try {
+    const d = JSON.parse(fs.readFileSync(AUTH_FILE, "utf8"));
+    const acc = d.accounts && d.accounts[name];
+    if (!acc || !acc.metadata || !acc.metadata.profileCipher) return;
+    const o = JSON.parse(acc.metadata.profileCipher);
+    const prof = JSON.parse(gcmDecrypt(o.data, o.iv, o.tag, PROFILE_AAD));
+    let cs;
+    try { cs = JSON.parse(prof.cloudSession); } catch { return; }
+    if (!cs || cs.refreshToken === newToken) return;
+    if (!authBackedUp) {
+      try { fs.copyFileSync(AUTH_FILE, `${AUTH_FILE}.proxy-bak`); authBackedUp = true; } catch { }
+    }
+    cs.refreshToken = newToken;
+    if (expMs) cs.refreshExpiresAt = expMs;
+    prof.cloudSession = JSON.stringify(cs);
+    acc.metadata.profileCipher = JSON.stringify({
+      cipherVersion: "zhanlu-credential-v1",
+      ...gcmEncrypt(JSON.stringify(prof), PROFILE_AAD),
+    });
+    const tmp = `${AUTH_FILE}.proxy-tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(d, null, 2));
+    fs.renameSync(tmp, AUTH_FILE);
+    console.log("[zhanlu-proxy] 新 refreshToken 已回写 auth_zhanlu.json（与客户端保持同一条链）");
+  } catch (e) {
+    console.error(`[zhanlu-proxy] 回写 refreshToken 失败：${e.message}（代理仍可用，但客户端下次刷新会掉线）`);
+  }
+}
+
+async function doRefreshDpop(d, refreshToken) {
+  const url = `${d.authBase}/api/client-auth/refresh`;
+  const body = JSON.stringify({ refreshToken, operationId: crypto.randomUUID() });
+  const r = await fetch(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      dpop: dpopProof("POST", url, undefined, computerId()),
+      "x-request-id": crypto.randomUUID(),
+    },
+    body,
+    signal: AbortSignal.timeout(65000),
+  });
+  const txt = await r.text();
+  if (!r.ok) {
+    let code = "";
+    try { code = JSON.parse(txt)?.code || ""; } catch { }
+    throw new Error(`DPoP 换 token 失败 ${r.status}${code ? " " + code : ""}：${txt.slice(0, 160)}`);
+  }
+  const sess = JSON.parse(txt);
+  if (!sess?.accessToken) throw new Error(`DPoP 换 token 返回里没有 accessToken：${txt.slice(0, 160)}`);
+  const rec = {
+    sessionId: d.sessionId,
+    token: sess.accessToken,
+    exp: Number(sess.accessExpiresAt) || null,
+    refreshToken: sess.refreshToken || refreshToken,
+    refreshExpiresAt: Number(sess.refreshExpiresAt) || null,
+    savedAt: new Date().toISOString(),
+  };
+  tokenCache.set(d.sessionId, rec);
+  writeDpopCache(rec);
+  if (rec.refreshToken !== refreshToken) writeBackRefreshToken(ACCOUNT, rec.refreshToken, rec.refreshExpiresAt);
+  d.refreshToken = rec.refreshToken;
+  return rec;
+}
+
+async function refreshDpopToken(d) {
+  // refreshToken 是一次性的：文件里那条可能已被客户端用掉，也可能被我们自己用掉。
+  // 三个候选依次试：ctx 里的 → 我们自己的缓存链 → 现读凭据文件（客户端可能刚轮换过）
+  const cached = readDpopCache();
+  let freshToken = null;
+  try { freshToken = loadAccount(ACCOUNT).dpop?.refreshToken || null; } catch { }
+  const cands = [...new Set([
+    d.refreshToken,
+    cached && cached.sessionId === d.sessionId ? cached.refreshToken : null,
+    freshToken,
+  ].filter(Boolean))];
+  let lastErr = null;
+  for (const rt of cands) {
+    try {
+      return await doRefreshDpop(d, rt);
+    } catch (e) {
+      lastErr = e;
+      if (!/INVALID_REFRESH_TOKEN|SESSION_EXPIRED/i.test(e.message)) throw e;
+      console.log(`[zhanlu-proxy] refreshToken 已失效，尝试下一条（${e.message.slice(0, 60)}）`);
+    }
+  }
+  throw new Error(
+    `${lastErr ? lastErr.message : "没有可用的 refreshToken"}` +
+    " —— refreshToken 一次性且已失效，请在湛卢客户端重新登录 ecloud 账号（短信验证），代理会自动跟上"
+  );
+}
+
+// 取可用 token：剩余有效期不足 2 分钟就换新的（客户端也是提前 120s 刷新）
+async function dpopToken(d, force) {
+  const c = tokenCache.get(d.sessionId);
+  if (!force && c && (!c.exp || c.exp - Date.now() > 120_000)) return c;
+  return await refreshDpopToken(d);
+}
+
+function dpopHeaders(d, rec, method, url) {
+  return {
+    authorization: `DPoP ${rec.token}`,
+    dpop: dpopProof(method, url, rec.token),
+    ...(d.gatewayId ? { "x-zl-credential-id": d.gatewayId } : {}),
+  };
+}
+
+// 用响应头判断是不是「proof/token 过期」——这类要重换 token 再试一次
+function dpopNeedsRetry(status, wwwAuth, body) {
+  if (status !== 401) return false;
+  return /DPoP/i.test(wwwAuth || "") || /invalid_token|PROOF_REPLAYED|INVALID_PROOF/i.test(body || "");
+}
 
 // ---------- CLI ----------
 
@@ -130,8 +366,18 @@ if (argv.includes("--diag")) {
       }
       try {
         const c = loadAccount(name);
+        console.log("渠道        :", c.channel, "| 模型清单路径:", c.modelsPath);
         console.log("凭据模式    :", c.authMode);
-        console.log("凭据掩码    :", c.apiKey.slice(0, 8) + "…" + c.apiKey.slice(-4), `(len=${c.apiKey.length})`);
+        if (c.authMode === "dpop") {
+          console.log("凭据说明    : DPoP 设备签名（会话换短期 token，全模型授权）");
+          console.log("鉴权基址    :", c.dpop?.authBase, "| 网关 id:", c.dpop?.gatewayId);
+          console.log("设备密钥    :", DEVICE ? "已加载 EC P-256" : `不可用（${deviceError}）`);
+        } else if (c.needsKeyProvision) {
+          console.log("凭据掩码    : (还没申请 sk- 密钥，首次请求时自动申请)");
+        } else {
+          console.log("凭据掩码    :", c.apiKey.slice(0, 8) + "…" + c.apiKey.slice(-4), `(len=${c.apiKey.length})`);
+        }
+        if (c.allowedModels.length) console.log("授权模型    :", c.allowedModels.join(", "));
         if (c.tokenExp) {
           const left = Math.round((c.tokenExp - Date.now()) / 1000);
           const human = left > 0 ? `还剩 ${Math.floor(left / 60)} 分钟` : `已过期 ${Math.floor(-left / 60)} 分钟`;
@@ -203,11 +449,87 @@ function jwtExp(token) {
   } catch { return null; }
 }
 
+// ---------- ecloud 的 IDE 密钥（sk-）----------
+// ecloud 走公网 https://ecloud.10086.cn/api/query/aigateway，该网关只认
+// `Authorization: Bearer sk-…` 的虚拟密钥，直接拿会话 id 会被 401
+// "Virtual Key expected … expected to start with 'sk-'"。
+// 密钥要用会话换：
+//   POST <base>/user/api/v1/external/ide/key/query-personal    {email}
+//   POST <base>/user/api/v1/external/ide/key/generate-personal {email}
+// 返回的密钥有效期约 90 天，且只授权下发时绑定的那个模型（其它模型 403
+// team_model_access_denied），所以模型清单要按授权过滤，不能照抄上游。
+const KEY_CACHE_FILE = path.join(AUTH_DIR, `.zhanlu-proxy-ide-key-${ACCOUNT}.json`);
+
+function readKeyCache() {
+  try { return JSON.parse(fs.readFileSync(KEY_CACHE_FILE, "utf8")); } catch { return null; }
+}
+function writeKeyCache(obj) {
+  try { fs.writeFileSync(KEY_CACHE_FILE, JSON.stringify(obj, null, 2), { mode: 0o600 }); } catch { /* 写不进就只留内存 */ }
+}
+function dropKeyCache() {
+  try { fs.unlinkSync(KEY_CACHE_FILE); } catch { }
+}
+
+async function callKeyApi(base, sessionId, profile, action) {
+  const headers = {
+    authorization: `Bearer ${sessionId}`,
+    "content-type": "application/json",
+    accept: "application/json",
+    "x-zhanlu-user-email": profile.email || "",
+    "x-zhanlu-model-base-url": profile.modelBaseUrl || "",
+  };
+  const r = await fetch(`${base}/user/api/v1/external/ide/key/${action}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email: profile.email }),
+    signal: AbortSignal.timeout(20000),
+  });
+  const txt = await r.text();
+  let j = null;
+  try { j = JSON.parse(txt); } catch { throw new Error(`密钥接口返回非 JSON（${r.status}）：${txt.slice(0, 160)}`); }
+  return { status: r.status, json: j };
+}
+
+async function provisionIdeKey(c) {
+  const { modelBaseUrl: base, sessionId, profile } = c;
+  if (!sessionId) throw new Error(`账号 "${ACCOUNT}" 拿不到会话 id，请在湛卢客户端重新登录`);
+  if (!profile.email) throw new Error(`账号 "${ACCOUNT}" 的 profile 里没有 email，无法申请 ecloud 密钥`);
+
+  let got = null;
+  const q = await callKeyApi(base, sessionId, profile, "query-personal");
+  if (q.json?.data?.key) got = q.json.data;
+  else if (q.status === 401 || q.json?.code === 401) {
+    throw new Error(`申请 ecloud 密钥被拒（${q.json?.message || q.status}），请在湛卢客户端重新登录 ecloud`);
+  }
+
+  if (!got) {
+    const g = await callKeyApi(base, sessionId, profile, "generate-personal");
+    if (!g.json?.data?.key) {
+      throw new Error(`下发 ecloud 密钥失败：${g.json?.message || JSON.stringify(g.json).slice(0, 160)}`);
+    }
+    got = g.json.data;
+  }
+
+  const rec = {
+    key: got.key,
+    email: got.email || profile.email,
+    expiresAt: got.expires_at || got.expiresAt || null,
+    models: got.models || null,
+    modelApiBaseUrl: got.model_api_base_url || null,
+    baseUrl: base,
+    fetchedAt: new Date().toISOString(),
+  };
+  writeKeyCache(rec);
+  console.log(`[zhanlu-proxy] 已取得 ecloud IDE 密钥 ${rec.key.slice(0, 8)}… 到期=${rec.expiresAt || "未知"} 绑定模型=${rec.models || "未标注"}`);
+  return rec;
+}
+
 // 湛卢现在有两种账号形态，取凭据的方式不同：
-//   type=api            → key 是加密的 API key（公网 ecloud 走这条，尚未改版）
-//   type=zhanlu_session → key 只是会话 id，真正能当 Bearer 的是 profile.lingjiAccessToken（moss JWT）
-// 客户端已废弃「个人 API key」（配置项 idePersonalKeyBaseUrl 标注 Retired），
-// 内网 lingji 因此整体转向会话模式。
+//   type=api            → key 是加密的 API key（老格式，仍兼容）
+//   type=zhanlu_session → key 解密后是会话 id：
+//        · lingji（内网）：profile 里有 lingjiAccessToken（moss JWT），直接当 Bearer
+//        · ecloud（公网）：profile 里没有 lingjiAccessToken，网关只认 sk- 虚拟密钥，
+//          要用会话去 user/api/v1/external/ide/key/* 换（见 provisionIdeKey）
 function loadAccount(name) {
   if (!fs.existsSync(KEY_FILE)) {
     throw new Error(`找不到 ${KEY_FILE}：请先安装湛卢并在客户端里登录一次`);
@@ -222,18 +544,66 @@ function loadAccount(name) {
   const profile = decodeProfile(meta) || {};
   const modelBaseUrl = profile.modelBaseUrl || profile.mobileModelBaseUrl || meta.modelBaseUrl;
 
-  let apiKey = null, authMode = null, tokenExp = null;
+  // 会话 id：zhanlu-auth-v1 加密的 account.key
+  let sessionId = "";
+  if (acc.key) {
+    try { sessionId = decodeKey(acc).trim(); } catch { /* 老格式或解不开，下面按类型报错 */ }
+  }
+
+  const loginEnv = String(profile.loginEnv || meta.loginEnv || "").trim();
+  const channel = profile.loginType === "lingji_sso" || loginEnv === "lingji" ? "lingji"
+    : profile.loginType === "ecloud_phone" || profile.loginType === "ecloud_credentials" || loginEnv === "mobile" ? "ecloud"
+      : "unknown";
+
+  let apiKey = null, authMode = null, tokenExp = null, needsKeyProvision = false;
+  let allowedModels = [];
+  let modelsPath = MODELS_PATH;
+  let dpop = null;
 
   if (acc.type === "zhanlu_session") {
-    const t = String(profile.lingjiAccessToken || "").trim();
-    if (!t) {
-      throw new Error(`账号 "${name}" 是会话模式但 profile 里没有 lingjiAccessToken，请在湛卢客户端重新登录`);
+    if (/reauth/i.test(sessionId)) {
+      throw new Error(`账号 "${name}" 的凭据已失效（上游标记 "${sessionId}"），请打开湛卢客户端重新登录该账号`);
     }
-    apiKey = t;
-    authMode = "session-token";
-    tokenExp = jwtExp(t) || (profile.lingjiExpireAt ? Number(profile.lingjiExpireAt) : null);
+    const jwt = String(profile.lingjiAccessToken || "").trim();
+    if (channel === "ecloud" && sessionId && profile.cloudSession && loadDevice()) {
+      // 公网 ecloud：走 DPoP 设备签名（账号完整授权，glm-5.3 等都能用）
+      const cs = JSON.parse(profile.cloudSession);
+      const authBase = String(cs.cloudBaseUrl || "").replace(/\/+$/, "");
+      if (authBase) {
+        const gw = (cs.gateways || []).find(g => modelBaseUrl.startsWith(String(g.baseUrl).replace(/\/+$/, ""))) || (cs.gateways || [])[0];
+        dpop = {
+          sessionId,
+          refreshToken: cs.refreshToken,
+          authBase,
+          gatewayId: gw ? gw.id : undefined,
+        };
+        authMode = "dpop";
+        modelsPath = process.env.UPSTREAM_MODELS || "/v1/models";
+      }
+    }
+    if (!authMode && jwt) {
+      apiKey = jwt;
+      authMode = "session-token";
+      tokenExp = jwtExp(jwt) || (profile.lingjiExpireAt ? Number(profile.lingjiExpireAt) : null);
+      // lingji 的模型清单走 /models
+    } else if (!authMode && sessionId) {
+      // 没有设备密钥时退回遗留的 IDE 个人密钥（只有默认模型能用的那条降级路）
+      const cache = readKeyCache();
+      authMode = "ide-key";
+      modelsPath = process.env.UPSTREAM_MODELS || "/v1/models"; // 公网网关的 /models 是 403
+      if (cache && cache.key && cache.baseUrl === modelBaseUrl) {
+        apiKey = cache.key;
+        tokenExp = Date.parse(cache.expiresAt || "") || null;
+        allowedModels = cache.models ? [].concat(cache.models) : [];
+      } else {
+        apiKey = "";
+        needsKeyProvision = true;
+      }
+    } else if (!authMode) {
+      throw new Error(`账号 "${name}" 是会话模式但解不出会话 id 也没有 lingjiAccessToken，请在湛卢客户端重新登录`);
+    }
   } else {
-    const k = acc.key ? decodeKey(acc).trim() : "";
+    const k = sessionId;
     if (!k) throw new Error(`账号 "${name}" 的 key 为空，请在湛卢客户端重新登录`);
     if (/reauth/i.test(k)) {
       throw new Error(`账号 "${name}" 的凭据已失效（上游标记 "${k}"），请打开湛卢客户端重新登录该账号`);
@@ -253,6 +623,12 @@ function loadAccount(name) {
     meta,
     authMode,
     tokenExp,
+    sessionId,
+    channel,
+    modelsPath,
+    allowedModels,
+    needsKeyProvision,
+    dpop,
     accountType: acc.type || "(未标注)",
     active: acc.active !== false,
   };
@@ -302,7 +678,85 @@ function refreshAuthIfChanged() {
   }
 }
 
-// ---------- 模型名映射 ----------
+// ecloud 的 sk- 密钥按需申请（启动时若已有缓存则不联网）。
+// 失败不抛到底层 exit，而是把原因留在 ctx.keyError 里，由 /health 和 503 暴露。
+let provisioning = null;
+let keyError = null;
+
+async function ensureKey() {
+  if (!ctx) throw new Error(initError || "凭据未加载");
+  if (!ctx.needsKeyProvision) return ctx;
+  if (!provisioning) {
+    provisioning = (async () => {
+      try {
+        const rec = await provisionIdeKey(ctx);
+        ctx = {
+          ...ctx,
+          apiKey: rec.key,
+          needsKeyProvision: false,
+          tokenExp: Date.parse(rec.expiresAt || "") || null,
+          allowedModels: rec.models ? [].concat(rec.models) : [],
+        };
+        keyError = null;
+      } catch (e) {
+        keyError = e.message;
+        throw e;
+      } finally {
+        provisioning = null;
+      }
+    })();
+  }
+  await provisioning;
+  return ctx;
+}
+
+// 上游说密钥失效/不存在时，作废缓存重新申请一次
+async function reprovisionKey() {
+  if (!ctx || ctx.authMode !== "ide-key") return false;
+  dropKeyCache();
+  ctx = { ...ctx, apiKey: "", needsKeyProvision: true };
+  await ensureKey();
+  return true;
+}
+
+// 每个请求前把凭据准备到位：DPoP 换 token / IDE 密钥按需申请 / 其余直接用
+async function ensureAuth() {
+  if (!ctx) throw new Error(initError || "凭据未加载");
+  if (ctx.authMode === "dpop") {
+    try {
+      const rec = await dpopToken(ctx.dpop, false);
+      ctx.tokenExp = rec.exp || null;
+      return ctx;
+    } catch (e) {
+      // 降级链：DPoP 换不到 token（refreshToken 失效等）就先退回遗留 IDE 密钥，
+      // 至少 qwen3.6 还能用，不至于整条通道瘫掉。下次重载凭据会再试 DPoP。
+      console.error(`[zhanlu-proxy] DPoP 不可用，降级到 IDE 密钥：${e.message}`);
+      const cache = readKeyCache();
+      ctx = {
+        ...ctx,
+        authMode: "ide-key",
+        dpop: null,
+        apiKey: cache && cache.key ? cache.key : "",
+        allowedModels: cache && cache.models ? [].concat(cache.models) : [],
+        needsKeyProvision: !(cache && cache.key),
+      };
+      keyError = e.message;
+      return await ensureKey();
+    }
+  }
+  if (ctx.needsKeyProvision) return await ensureKey();
+  return ctx;
+}
+
+// 给上游请求生成鉴权头（DPoP 需要 method/url 一起参与签名）
+async function authHeadersFor(method, url) {
+  if (ctx.authMode === "dpop") {
+    const rec = await dpopToken(ctx.dpop, false);
+    ctx.tokenExp = rec.exp || null;
+    return dpopHeaders(ctx.dpop, rec, method, url);
+  }
+  return { authorization: `Bearer ${ctx.apiKey}` };
+}
 
 const withPrefix = (id) => (MODEL_PREFIX ? `${MODEL_PREFIX}/${id}` : id);
 const stripPrefix = (id) => {
@@ -345,7 +799,10 @@ async function route(req, res) {
       accountType: ctx.accountType,
       authMode: ctx.authMode,
       modelBaseUrl: ctx.modelBaseUrl,
-      apiKeyMask: ctx.apiKey.slice(0, 6) + "…" + ctx.apiKey.slice(-2),
+      modelsPath: ctx.modelsPath || MODELS_PATH,
+      apiKeyMask: ctx.apiKey ? ctx.apiKey.slice(0, 6) + "…" + ctx.apiKey.slice(-2) : null,
+      allowedModels: ctx.allowedModels && ctx.allowedModels.length ? ctx.allowedModels : null,
+      keyError: keyError,
       tokenExpiresInSec: tokenLeftSec,
       tokenExpired: tokenLeftSec !== null && tokenLeftSec <= 0,
       proxyAuth: PROXY_API_KEY ? "bearer" : "loopback-free",
@@ -359,7 +816,15 @@ async function route(req, res) {
       error: { message: `代理未就绪：${initError}` },
     }));
   }
+  // ecloud 的 DPoP token 需要先换；IDE 密钥可能还没申请（首次启动 / 缓存过期）
+  if (ctx.needsKeyProvision || ctx.authMode === "dpop") {
+    try { await ensureAuth(); } catch (e) {
+      res.writeHead(503, { "content-type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({ error: { message: `代理未就绪：${e.message}` } }));
+    }
+  }
   if (p === "/v1/models" || p === "/models") return listModels(req, res);
+  if (req.method === "POST" && p.endsWith("/chat/completions")) return forward(req, res, ctx.modelBaseUrl + REQ_PATH, "POST");
   if (req.method === "POST" && p.endsWith("/chat/completions")) return forward(req, res, ctx.modelBaseUrl + REQ_PATH, "POST");
 
   res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
@@ -378,15 +843,20 @@ async function listModels(req, res) {
     return res.end(modelsCache.body);
   }
   try {
-    const r = await fetch(ctx.modelBaseUrl + MODELS_PATH, {
-      headers: { authorization: `Bearer ${ctx.apiKey}`, accept: "application/json" },
+    const modelsUrl = ctx.modelBaseUrl + (ctx.modelsPath || MODELS_PATH);
+    const r = await fetch(modelsUrl, {
+      headers: { ...(await authHeadersFor("GET", modelsUrl)), accept: "application/json" },
       // 上游连不通时快速失败：不设超时会让客户端一进来就卡住（fetch 默认永不超时）
       signal: AbortSignal.timeout(5000),
     });
     if (r.ok) {
       const body = await r.json();
       if (Array.isArray(body && body.data)) {
-        body.data = body.data.map(m => ({ ...m, id: withPrefix(m.id) }));
+        // 遗留 IDE 密钥只授权一个模型，其它模型上游会 403，所以按授权过滤；
+        // DPoP 通道是完整授权，不过滤（上游目录本身可能含已下线条目，那是上游的事）。
+        const allow = ctx.allowedModels && ctx.allowedModels.length ? new Set(ctx.allowedModels) : null;
+        const list = allow ? body.data.filter(m => allow.has(m.id) || allow.has(stripPrefix(m.id))) : body.data;
+        body.data = list.map(m => ({ ...m, id: withPrefix(m.id) }));
         const txt = JSON.stringify(body);
         modelsCache = { at: Date.now(), body: txt };
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -395,13 +865,49 @@ async function listModels(req, res) {
     }
   } catch { /* 上游不给清单就走兜底 */ }
 
+  const fallback = ctx.allowedModels && ctx.allowedModels.length ? ctx.allowedModels : MODEL_FALLBACK;
+
   const txt = JSON.stringify({
     object: "list",
-    data: MODEL_FALLBACK.map(id => ({ id: withPrefix(id), object: "model", owned_by: "zhanlu" })),
+    data: fallback.map(id => ({ id: withPrefix(id), object: "model", owned_by: "zhanlu" })),
   });
   modelsCache = { at: Date.now(), body: txt };
   res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
   res.end(txt);
+}
+
+// 把上游的 403/404/401 翻成人能看懂的话。DSH 只把 message 显示出来，
+// 原样透传「上游返回 403」很容易被误读成「API 密钥无效」，所以这里带上原因和可用清单。
+function upstreamErrorBody(status, detail, model, upstream) {
+  const allow = ctx && ctx.allowedModels && ctx.allowedModels.length ? ctx.allowedModels : null;
+  let hint = "";
+  let code = status;
+  if (status === 403) {
+    // 模型不在本渠道授权范围 → 这属于客户端配置错误，用 400 回，别让客户端当成鉴权失败
+    if (/model_access_denied|model/i.test(detail)) code = 400;
+    hint = allow
+      ? `模型 "${model || "?"}" 不在本渠道授权范围。${MODEL_PREFIX || "本实例"} 当前只有：${allow.join(", ")}`
+      : `上游拒绝访问模型 "${model || "?"}"（权限不足 team_model_access_denied）`;
+  } else if (status === 404 || /not[ _]?found|not[ _]?exist|invalid[ _]?model/i.test(detail)) {
+    hint = `上游没有模型 "${model || "?"}"${allow ? `。本渠道当前只有：${allow.join(", ")}` : ""}`;
+  } else if (status === 401) {
+    hint = "上游拒绝该凭据：去湛卢客户端重新登录这个账号，或用 node index.mjs --diag 看凭据状态";
+  }
+  return {
+    status: code,
+    body: {
+      error: {
+        message: hint ? `${hint}` : `上游返回 ${status}`,
+        type: code === 400 ? "invalid_request_error" : "upstream_error",
+        code,
+        upstream_status: status,
+        model: model || null,
+        available: allow,
+        upstream,
+        detail: detail.slice(0, 500),
+      },
+    },
+  };
 }
 
 async function forward(req, res, upstream, method) {
@@ -409,12 +915,6 @@ async function forward(req, res, upstream, method) {
     res.writeHead(401, { "content-type": "application/json" });
     return res.end(JSON.stringify({ error: { message: "unauthorized" } }));
   }
-
-  const headers = {
-    authorization: `Bearer ${ctx.apiKey}`,
-    "content-type": "application/json",
-    accept: req.headers["accept"] || "application/json",
-  };
 
   let body;
   let parsedBody = null; // 保留解析结果，供 400 重试使用
@@ -451,7 +951,13 @@ async function forward(req, res, upstream, method) {
     return Buffer.from(JSON.stringify(copy), "utf8");
   };
 
-  const doFetch = (b) => fetch(upstream, { method, headers, body: b });
+  // DPoP 的 proof 里含 htm/htu/ath，且每次要新的 jti —— 所以每次请求都现算头
+  const buildHeaders = async () => ({
+    ...(await authHeadersFor(method, upstream)),
+    "content-type": "application/json",
+    accept: req.headers["accept"] || "application/json",
+  });
+  const doFetch = async (b) => fetch(upstream, { method, headers: await buildHeaders(), body: b });
 
   const streamResponse = async (r) => {
     res.writeHead(r.status, { "content-type": r.headers.get("content-type") || "application/json" });
@@ -466,6 +972,42 @@ async function forward(req, res, upstream, method) {
 
   try {
     let r = await doFetch(body);
+    // DPoP：token 过期或 proof 被拒时，重新换 token（新 ath/jti）再试一次。
+    // 客户端自身也是这么兜的，所以正常情况下用户不该看到 token 过期错误。
+    if (ctx.authMode === "dpop" && r.status === 401) {
+      let t = "";
+      try { t = await r.text(); } catch { }
+      if (dpopNeedsRetry(r.status, r.headers.get("www-authenticate"), t)) {
+        console.log(`[zhanlu-proxy] DPoP 401（${t.slice(0, 90)}）→ 换 token 重试`);
+        await dpopToken(ctx.dpop, true);
+        r = await doFetch(body);
+      } else {
+        {
+          const err = upstreamErrorBody(401, t, parsedBody?.model, upstream);
+          if (!res.headersSent) res.writeHead(err.status, { "content-type": "application/json; charset=utf-8" });
+          return res.end(JSON.stringify(err.body));
+        }
+      }
+    }
+    // ecloud 遗留 IDE 密钥有 90 天有效期，也可能被后台重置：上游判它不存在时
+    // 作废本地缓存、重新申请一次再重试，免得用户每三个月手动报错一次。
+    if (r.status === 401 && ctx.authMode === "ide-key") {
+      let t = "";
+      try { t = await r.text(); } catch { }
+      if (/token_not_found_in_db|未授权|checkAPIKey|请检查API ?Key/i.test(t)) {
+        console.log(`[zhanlu-proxy] ecloud 密钥失效 -> 重新申请（上游：${t.slice(0, 90)}）`);
+        try {
+          await reprovisionKey();
+        } catch (e) {
+          if (!res.headersSent) res.writeHead(503, { "content-type": "application/json; charset=utf-8" });
+          return res.end(JSON.stringify({ error: { message: `重新申请 ecloud 密钥失败：${e.message}` } }));
+        }
+        r = await doFetch(body);
+      } else {
+        if (!res.headersSent) res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify({ error: { message: "上游鉴权失败", upstream, detail: t.slice(0, 400) } }));
+      }
+    }
     if (r.status === 400 && parsedBody) {
       const txt = await r.text();
       if (txt.includes("messages结构")) {
@@ -479,20 +1021,22 @@ async function forward(req, res, upstream, method) {
       if (!r.ok) {
         const txt2 = await r.text();
         console.log(`[zhanlu-proxy] 上游 ${r.status} @ ${upstream} -> ${txt2.slice(0, 200)}`);
-        if (!res.headersSent) res.writeHead(r.status, { "content-type": "application/json; charset=utf-8" });
-        return res.end(JSON.stringify({
-          error: { message: `上游返回 ${r.status}`, upstream, detail: txt2.slice(0, 500) },
-        }));
+        {
+          const err = upstreamErrorBody(r.status, txt2, parsedBody?.model, upstream);
+          if (!res.headersSent) res.writeHead(err.status, { "content-type": "application/json; charset=utf-8" });
+          return res.end(JSON.stringify(err.body));
+        }
       }
       await streamResponse(r);
     } else {
       if (!r.ok) {
         const txt = await r.text();
         console.log(`[zhanlu-proxy] 上游 ${r.status} @ ${upstream} -> ${txt.slice(0, 200)}`);
-        if (!res.headersSent) res.writeHead(r.status, { "content-type": "application/json; charset=utf-8" });
-        return res.end(JSON.stringify({
-          error: { message: `上游返回 ${r.status}`, upstream, detail: txt.slice(0, 500) },
-        }));
+        {
+          const err = upstreamErrorBody(r.status, txt, parsedBody?.model, upstream);
+          if (!res.headersSent) res.writeHead(err.status, { "content-type": "application/json; charset=utf-8" });
+          return res.end(JSON.stringify(err.body));
+        }
       }
       await streamResponse(r);
     }
@@ -536,8 +1080,16 @@ server.listen(PORT, HOST, () => {
     return;
   }
   console.log(`[zhanlu-proxy] 上游=${ctx.modelBaseUrl}`);
-  console.log(`[zhanlu-proxy] 账号类型=${ctx.accountType}  凭据模式=${ctx.authMode}`);
-  console.log(`[zhanlu-proxy] 明文 key=${ctx.apiKey.slice(0, 6)}…${ctx.apiKey.slice(-2)}（仅在本机内存，不落盘不外传）`);
+  console.log(`[zhanlu-proxy] 渠道=${ctx.channel}  账号类型=${ctx.accountType}  凭据模式=${ctx.authMode}  清单=${ctx.modelsPath}`);
+  if (ctx.authMode === "dpop") {
+    console.log(`[zhanlu-proxy] DPoP 通道：鉴权基址=${ctx.dpop?.authBase}  网关 id=${ctx.dpop?.gatewayId}  设备密钥=EC P-256`);
+    console.log("[zhanlu-proxy] token 首次请求时换，之后按 120 秒提前量自动续期");
+  } else if (ctx.needsKeyProvision) {
+    console.log("[zhanlu-proxy] ecloud 的 sk- 密钥还没申请，首个请求会自动申请（约 1 秒）");
+  } else {
+    console.log(`[zhanlu-proxy] 明文 key=${ctx.apiKey.slice(0, 6)}…${ctx.apiKey.slice(-2)}（仅在本机内存，密钥缓存文件在凭证目录）`);
+  }
+  if (ctx.allowedModels.length) console.log(`[zhanlu-proxy] 授权模型=${ctx.allowedModels.join(", ")}（其余模型上游会 403）`);
   if (ctx.tokenExp) {
     const left = Math.round((ctx.tokenExp - Date.now()) / 1000);
     console.log(`[zhanlu-proxy] 凭据到期=${new Date(ctx.tokenExp).toLocaleString("zh-CN")}（${left > 0 ? `还剩 ${Math.floor(left / 60)} 分钟` : "已过期，请重新登录"}）`);

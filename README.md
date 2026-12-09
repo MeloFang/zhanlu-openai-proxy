@@ -68,12 +68,101 @@
 
 | `accounts.<名>.type` | 含义 | 拿什么当 `Authorization: Bearer` |
 |---|---|---|
-| `api` | 传统 API key 模式（公网 `ecloud` 仍走这条） | `key` 解密出的明文 key |
-| `zhanlu_session` | 会话模式（内网 `lingji` 已切换） | `profile.lingjiAccessToken`（moss JWT，有 `exp`） |
+| `api` | 传统 API key 模式（老格式，保留兼容） | `key` 解密出的明文 key |
+| `zhanlu_session` | 会话模式（当前 `lingji` 与 `ecloud` 都是这条） | 见下：两个渠道取法**不同** |
 
-湛卢客户端已废弃「个人 API key」（其配置项 `idePersonalKeyBaseUrl` 标注为 `Retired`），内网账号因此整体转向会话模式。会话 token 有效期通常只有数小时，过期后需在湛卢客户端重新登录，代理会在 `/health` 里报 `tokenExpired: true`。
+会话模式下，`key` 解密出来是**会话 id**，但两个渠道的网关要求不一样：
+
+| 渠道 | 上游 | 能直接当 Bearer 的 |
+|---|---|---|
+| `lingji`（内网） | `https://rdcloud.4c.hq.cmcc/.../aigateway` | `profile.lingjiAccessToken`（moss JWT，带 `exp`，数小时有效） |
+| `ecloud`（公网） | `https://ecloud.10086.cn/api/query/aigateway` | **什么都没有** —— 必须用会话换一把 `sk-` 虚拟密钥 |
 
 > 若某账号 `key` 解出来是 `reauthentication-required`，说明该账号在湛卢里已掉登录，必须重新登录，代理无法代劳。
+
+### 公网 ecloud 的正牌通道：DPoP 设备签名
+
+客户端请求网关时**根本不用 API key**，用的是 DPoP（RFC 9449）。反编译 `zhanlu-agent/bin/zl.exe` 后确认的流程：
+
+1. 用会话里的 `refreshToken` 换短期 `accessToken`：
+   `POST <cloudSession.cloudBaseUrl>/api/client-auth/refresh`，body `{refreshToken, operationId}`，
+   头里带一个 **DPoP proof**（无 `ath`，含 `zl_computer_id`）；
+2. 每次请求现签 proof：`ES256` JWT，header 里放设备公钥 `jwk`，
+   payload `{htm, htu, iat, jti, ath=sha256(accessToken)}`，用 `.zhanlu-device.json` 的 EC P-256 私钥签（`ieee-p1363`）；
+3. 请求头：`Authorization: DPoP <accessToken>` + `DPoP: <proof>` + `X-ZL-Credential-ID: <gateway.id>`（`official`）；
+4. 收到 `401` + `WWW-Authenticate: DPoP error="invalid_token"` 就重换 token 再试一次。
+
+这条通道拿到的是**账号完整授权**，`glm-5.3` / `glm-5.3-flash` / `deepseek-v4.1-flash` 全都能用。
+本项目的顺序是 **DPoP 优先，失败自动降级到遗留 IDE 密钥**（那时只剩 `moma/qwen3.6-35b-a3b`）。
+
+⚠️ `.zhanlu-device.json` 用 AAD `zhanlu-device-v1` 可解出设备 EC 私钥，签名就是用它。
+⚠️ **`refreshToken` 是一次性的**：换一次，旧的就作废。所以代理换完会把新 token
+**回写进 `auth_zhanlu.json`**（先备份成 `.proxy-bak`，可用 `ZHANLU_NO_WRITEBACK=1` 关闭），
+让客户端和代理共用同一条链。若已失效，报错会明确要求去客户端重新登录。
+
+### 已知限制：ecloud 在公司外网等网络环境下可能登录不上
+
+ecloud（公网渠道）不是「有网就能用」。实测在**公司外网出口 / 办公网策略限制**的环境下，会出现：
+
+- `POST /api/client-auth/refresh` 直接 `fetch failed`（TCP 连不上或连接被重置），换不到 token；
+- 或者网关返回 `401`，客户端表现为「API 密钥无效」「本轮运行失败」；
+- 代理侧表现为 `/health` 里 `keyError` 有值、请求报 `503 代理未就绪`，或自动降级到遗留 IDE 密钥（此时只剩 `moma/qwen3.6-35b-a3b`）。
+
+同一个账号在家里宽带、手机热点下通常正常，说明这是**网络出口与平台策略**的问题，不是凭据或代码问题。
+遇到这种情况按下面处理：
+
+1. 换网络（手机热点 / 家庭宽带）再试，不要反复重登，重登也会在同样的出口被拒；
+2. 需要稳定用 `glm-5.3` 等模型时，走内网渠道 `lingji`（需零信任接入业务网），公网渠道只当备用；
+3. 内网环境还有一个坑：零信任常常**按进程放行**，`node.exe` 不在白名单时，代理连不上 `rdcloud.4c.hq.cmcc`，
+   而湛卢客户端能连——此时把 `C:\Program Files\nodejs\node.exe` 加进零信任的受控应用即可。
+
+### 公网网关只认 sk- 虚拟密钥
+
+拿会话 id 直接请求 ecloud 会一直 401：
+
+```json
+{"error":{"message":"Virtual Key expected. Received=e9ca****651c, expected to start with 'sk-'.",
+          "type":"auth_error","code":"401"}}
+```
+
+正确的换法是（用会话 id 做 Bearer 调下面两个接口，body 只放 `email`）：
+
+```
+POST <base>/user/api/v1/external/ide/key/query-personal     {"email":"…"}
+POST <base>/user/api/v1/external/ide/key/generate-personal  {"email":"…"}
+→ {"code":200,"message":"API Key创建成功","data":{
+     "key":"sk-…","expires_at":"2027-03-07T15:59:09Z",
+     "models":"moma/qwen3.6-35b-a3b","model_api_base_url":"http://10.155.208.190:31114/aigateway"}}
+```
+
+代理的行为：
+
+1. 启动时若有缓存（`~/.local/share/zhanlu/.zhanlu-proxy-ide-key-<账号>.json`，权限 `600`）就直接用，不联网；
+2. 没有缓存则第一次请求时 `query-personal` → 没有就 `generate-personal`；
+3. 上游回 401 `token_not_found_in_db`（90 天到期 / 被后台重置）时自动作废缓存重申请并重试一次。
+
+⚠️ 这把密钥**只授权下发时绑定的那一个模型**（当前 `moma/qwen3.6-35b-a3b`，支持图片输入、262k 上下文）。
+换其它模型上游回 `403 team_model_access_denied`。所以 `/v1/models` 会按授权过滤，不照抄上游清单——
+列出来的都是真能用的。下发时传 `model`/`models` 参数**无效**，仍然只绑那一个。
+
+### 内网证书：湛卢自带内部根 CA
+
+内网网关用的是中国移动内部 CA 签发的证书：
+
+```
+cause: unable to verify the first certificate;
+       if the root CA is installed locally, try running Node.js with --use-system-ca
+```
+
+`--use-system-ca` 救不了——这张 CA **不在 Windows 证书库里**。湛卢客户端自己带了一份：
+
+```
+C:\Program Files\Zhanlu\resources\app\zhanlu-agent\resources\cmcc-internal-ca-bundle.pem
+  → CMCA Internal Root CA_2048 (China Mobile)
+```
+
+代理启动时把它并入默认信任链（`tls.setDefaultCACertificates`），所以不需要任何环境变量。
+这是「信任这张企业 CA」，**不是**关掉 TLS 校验。要换路径用 `ZHANLU_CA_BUNDLE`。
 
 ### 初始化失败不会让端口消失
 
@@ -263,9 +352,10 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
 | `MODEL_PREFIX` | 空 | 模型名命名空间，多实例并存时用于区分 |
 | `PROXY_API_KEY` | 空 | 设置后本端口要求 `Authorization: Bearer <key>`；留空则本机回环免校验 |
 | `MODEL_FALLBACK` | 内置 9 个 `moma/*` | 上游 `/models` 不可用时的兜底清单，逗号分隔；设空串则完全依赖上游 |
-| `ZHANLU_AUTH_DIR` | `~/.local/share/zhanlu` | 凭证目录 |
+| `ZHANLU_AUTH_DIR` | `~/.local/share/zhanlu` | 凭证目录（ecloud 的 `sk-` 缓存也写这里，权限 600） |
 | `UPSTREAM_PATH` | `/chat/completions` | 上游对话路径 |
-| `UPSTREAM_MODELS` | `/models` | 上游模型清单路径 |
+| `UPSTREAM_MODELS` | 内网 `/models`、公网 `/v1/models` | 上游模型清单路径（公网网关的 `/models` 返回 403） |
+| `ZHANLU_CA_BUNDLE` | 湛卢内置 `cmcc-internal-ca-bundle.pem` | 额外信任的企业根证书路径 |
 
 ---
 
@@ -292,6 +382,22 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
 
 **`上游返回 403` 或 `/models` 拿不到清单**
 部分内网网关不开放 `/models`，只开放对话接口。代理会自动回退到 `MODEL_FALLBACK` 内置清单，不影响对话。
+
+**`fetch failed ... unable to verify the first certificate`**
+内网网关的证书由「中国移动内部 CA」签发，`--use-system-ca` 无效，因为这张 CA 不在 Windows 证书库里。
+本代理启动时会自动并入湛卢自带的那份 PEM（见上文「内网证书」）。若换了安装路径，用 `ZHANLU_CA_BUNDLE` 指过去。
+注意：这跟 `ENOTFOUND` / `Connect Timeout` 是两回事——证书错误说明 TCP 已经通了，域名问题说明还没通。
+
+**`上游返回 401` 且 detail 是 `Virtual Key expected … expected to start with 'sk-'`**
+这是公网 `ecloud` 网关：它不认会话 id，只认 `sk-` 虚拟密钥。本代理会自动用会话去换（见上文
+「公网网关只认 sk- 虚拟密钥」）。若换也换不出来，通常是账号在湛卢里掉登录了，重新登录后密钥会重新生成。
+
+**`上游返回 403` 且 detail 是 `team_model_access_denied`**
+公网密钥只授权下发时绑定的那一个模型。换模型会被拒，不是配置错。
+
+**`/health` 里 `keyError` 是 `DPoP 换 token 失败 … fetch failed`**
+ecloud 公网渠道在公司外网、办公网出口下经常连不上鉴权服务（TCP 不通/被重置），这**不是凭据问题，重登也没用**。
+详见上文「已知限制」：换手机热点或家里宽带再试；要稳定用 `glm-5.3` 请走内网 `lingji`。
 
 **`上游返回 401`**
 凭据失效了。先用 `node index.mjs --diag` 看是哪种情况：
