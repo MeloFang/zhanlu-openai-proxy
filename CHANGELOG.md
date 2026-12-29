@@ -9,7 +9,36 @@
 
 ## [Unreleased]
 
-暂无。
+### 新增
+
+- **`ZHANLU_DUMP_DIR` 调试存档**：设置后把每个请求体存成 `<时间戳>__<模型>.req.json`，
+  上游错误响应存成同时间戳的 `.err<状态码>.txt`，用于排查上游「内容安全审核」到底拒了什么。
+  不设则完全不落盘；请求体含完整对话内容，`.gitignore` 已忽略 `dumps/`。
+- **企业根证书自动探测**：湛卢安装位置可选盘（实测有装在 `E:\Zhanlu`），不再只认 `C:\Program Files`。
+  启动时按 `ZHANLU_CA_BUNDLE` → Program Files → 各盘符根目录 查找，日志打印实际使用的文件。
+
+### 变更
+
+- **内网 `lingji` 也改走 DPoP 设备签名**：两个渠道的网关都不再接受会话 JWT / 会话 id。
+  只要凭据里有 `cloudSession` 且有 `refreshToken`，`lingji` 与 `ecloud` 都走同一条 DPoP 链；
+  `lingjiAccessToken` 仅作旧网关兜底。
+- `lingji` **没有降级凭据**：DPoP 换不到 token 直接把原因抛给客户端（503 + `keyError`），不再假装可用；
+  只有 `ecloud` 才降级到遗留 IDE 密钥。`refreshToken` 失效的提示改为带账号名，不再写死 ecloud。
+
+### 修复
+
+- **400 响应体被读两次**：以前先 `text()` 判「messages结构」，没命中时又 `text()` 一次，
+  报 `Body is unusable: Body has already been read`，把上游真实的 400 原因吞成 502。现改为只读一次并复用。
+- `ZHANLU_DUMP_DIR` 下错误存档与请求存档时间戳不一致（配对不上），改为共用同一时间戳；
+  DPoP / IDE 密钥的 401 分支也补上错误存档。
+- DPoP 成功换到 token 后清空遗留的 `keyError`，`/health` 不再一直显示旧错误。
+- 删除 `route()` 里重复的一条 `/chat/completions` 判断。
+
+### 文档
+
+- **状态公告更新为 2026-12-29**：`ecloud` 重新登录后实测恢复（DPoP `/v1/models` 6 个模型，
+  `glm-5.3` 非流式、`deepseek-v4.1-flash` 流式均正常，refreshToken 回写正常）；
+  「已知限制」保留 12-13 的受限出口记录备查。
 
 ---
 

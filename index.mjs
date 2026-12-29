@@ -40,6 +40,10 @@ const PORT = Number(process.env.PORT || 8788);
 const HOST = process.env.HOST || "127.0.0.1";
 const PROXY_API_KEY = (process.env.PROXY_API_KEY || "").trim(); // 留空 = 本机回环免校验
 
+// 调试存档：设 ZHANLU_DUMP_DIR 后，把每个请求体和上游错误响应各存一份。
+// 上游偶发「内容安全审核」拒绝时不返回具体命中位置，只能这样对照原文排查。
+const DUMP_DIR = (process.env.ZHANLU_DUMP_DIR || "").trim();
+
 // 上游路径：湛卢自己的拼法是 `${modelBaseUrl}/chat/completions`、`${modelBaseUrl}/models`（没有 /v1 前缀）
 const REQ_PATH = process.env.UPSTREAM_PATH || "/chat/completions";
 const MODELS_PATH = process.env.UPSTREAM_MODELS || "/models";
@@ -60,29 +64,50 @@ const START_AT = Date.now();
 // 它不在 Windows 系统证书库里，所以 Node 直接请求内网网关会报
 // "unable to verify the first certificate"。客户端自己就是用这份 PEM 的。
 // 这里把这份证书并入默认信任链——是「信任该 CA」，不是关掉 TLS 校验。
-const CA_BUNDLE_CANDIDATES = [
-  process.env.ZHANLU_CA_BUNDLE,
-  "C:\\Program Files\\Zhanlu\\resources\\app\\zhanlu-agent\\resources\\cmcc-internal-ca-bundle.pem",
-  path.join(process.env.ProgramFiles || "C:\\Program Files", "Zhanlu", "resources", "app", "zhanlu-agent", "resources", "cmcc-internal-ca-bundle.pem"),
-  process.env.NODE_EXTRA_CA_CERTS,
-].filter(Boolean);
+const CA_BUNDLE_REL = path.join("resources", "app", "zhanlu-agent", "resources", "cmcc-internal-ca-bundle.pem");
+
+// 湛卢不一定装在 C:\Program Files：安装器允许选盘（实测有装在 E:\Zhanlu 的）。
+// 所以按 环境变量 → 常见安装位置 → 各盘符根目录 的顺序找，找不到再报提示。
+function findCaBundles() {
+  const out = [];
+  if (process.env.ZHANLU_CA_BUNDLE) {
+    if (fs.existsSync(process.env.ZHANLU_CA_BUNDLE)) out.push(process.env.ZHANLU_CA_BUNDLE);
+    else console.error(`[zhanlu-proxy] ZHANLU_CA_BUNDLE 指向的文件不存在：${process.env.ZHANLU_CA_BUNDLE}`);
+  }
+  const roots = ["C:\\Program Files\\Zhanlu", "C:\\Program Files (x86)\\Zhanlu"];
+  for (const drive of ["C", "D", "E", "F", "G", "H"]) roots.push(`${drive}:\\Zhanlu`);
+  for (const root of roots) {
+    const f = path.join(root, CA_BUNDLE_REL);
+    if (out.includes(f)) continue;
+    try { if (fs.existsSync(f)) out.push(f); } catch { /* 盘符不存在 */ }
+  }
+  return out;
+}
 
 function installExtraCAs() {
   if (typeof tls.setDefaultCACertificates !== "function") return;
+  const files = findCaBundles();
   const pems = [];
-  for (const f of CA_BUNDLE_CANDIDATES) {
+  let usedFile = "";
+  for (const f of files) {
     try {
-      if (fs.existsSync(f)) pems.push(fs.readFileSync(f, "utf8"));
+      const txt = fs.readFileSync(f, "utf8");
+      pems.push(txt);
+      if (!usedFile) usedFile = f;
     } catch { /* 读不到就跳过 */ }
   }
   const extra = (pems.join("\n").match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || []);
-  if (!extra.length) return;
+  if (!extra.length) {
+    console.error("[zhanlu-proxy] 没找到湛卢自带的企业根证书（cmcc-internal-ca-bundle.pem）。" +
+      "内网 HTTPS 若报 unable to verify the first certificate，请用 ZHANLU_CA_BUNDLE 指过去。");
+    return;
+  }
   try {
     const base = tls.getCACertificates("default");
     let system = [];
     try { system = tls.getCACertificates("system"); } catch { /* 旧版 Node 没有 */ }
     tls.setDefaultCACertificates([...base, ...system, ...extra]);
-    console.log(`[zhanlu-proxy] 已并入企业根证书 ${extra.length} 张（湛卢内置 CA，内网 HTTPS 用它验签）`);
+    console.log(`[zhanlu-proxy] 已并入企业根证书 ${extra.length} 张 ← ${usedFile}`);
   } catch (e) {
     console.error(`[zhanlu-proxy] 并入企业根证书失败：${e.message}`);
   }
@@ -265,7 +290,7 @@ async function refreshDpopToken(d) {
   }
   throw new Error(
     `${lastErr ? lastErr.message : "没有可用的 refreshToken"}` +
-    " —— refreshToken 一次性且已失效，请在湛卢客户端重新登录 ecloud 账号（短信验证），代理会自动跟上"
+    ` —— refreshToken 一次性且已失效，请在湛卢客户端重新登录账号 "${ACCOUNT}"，代理会自动跟上`
   );
 }
 
@@ -565,11 +590,13 @@ function loadAccount(name) {
       throw new Error(`账号 "${name}" 的凭据已失效（上游标记 "${sessionId}"），请打开湛卢客户端重新登录该账号`);
     }
     const jwt = String(profile.lingjiAccessToken || "").trim();
-    if (channel === "ecloud" && sessionId && profile.cloudSession && loadDevice()) {
-      // 公网 ecloud：走 DPoP 设备签名（账号完整授权，glm-5.3 等都能用）
+    // 两个渠道的网关现在都不收 JWT / 会话 id，只收 DPoP 或 sk- 虚拟密钥。
+    // 所以只要有 cloudSession + 设备密钥，就走 DPoP（内网 lingji 也是这条路，
+    // 鉴权基址只是把 .../aigateway 换成 .../zhanlu-cloud）。
+    if (sessionId && profile.cloudSession && loadDevice()) {
       const cs = JSON.parse(profile.cloudSession);
       const authBase = String(cs.cloudBaseUrl || "").replace(/\/+$/, "");
-      if (authBase) {
+      if (authBase && cs.refreshToken) {
         const gw = (cs.gateways || []).find(g => modelBaseUrl.startsWith(String(g.baseUrl).replace(/\/+$/, ""))) || (cs.gateways || [])[0];
         dpop = {
           sessionId,
@@ -578,16 +605,19 @@ function loadAccount(name) {
           gatewayId: gw ? gw.id : undefined,
         };
         authMode = "dpop";
-        modelsPath = process.env.UPSTREAM_MODELS || "/v1/models";
+        modelsPath = channel === "ecloud"
+          ? (process.env.UPSTREAM_MODELS || "/v1/models")  // 公网网关的 /models 是 403
+          : MODELS_PATH;
       }
     }
     if (!authMode && jwt) {
+      // 兜底：老版本网关还能吃 JWT 的情况下才用得上（现在会回 401）
       apiKey = jwt;
       authMode = "session-token";
       tokenExp = jwtExp(jwt) || (profile.lingjiExpireAt ? Number(profile.lingjiExpireAt) : null);
       // lingji 的模型清单走 /models
-    } else if (!authMode && sessionId) {
-      // 没有设备密钥时退回遗留的 IDE 个人密钥（只有默认模型能用的那条降级路）
+    } else if (!authMode && sessionId && channel === "ecloud") {
+      // 没有设备密钥时退回遗留的 IDE 个人密钥（只有 ecloud 有这条路，且只绑一个模型）
       const cache = readKeyCache();
       authMode = "ide-key";
       modelsPath = process.env.UPSTREAM_MODELS || "/v1/models"; // 公网网关的 /models 是 403
@@ -600,7 +630,7 @@ function loadAccount(name) {
         needsKeyProvision = true;
       }
     } else if (!authMode) {
-      throw new Error(`账号 "${name}" 是会话模式但解不出会话 id 也没有 lingjiAccessToken，请在湛卢客户端重新登录`);
+      throw new Error(`账号 "${name}" 是会话模式但取不到可用凭据（没有 cloudSession/设备密钥，也没有 lingjiAccessToken），请在湛卢客户端重新登录`);
     }
   } else {
     const k = sessionId;
@@ -726,10 +756,15 @@ async function ensureAuth() {
     try {
       const rec = await dpopToken(ctx.dpop, false);
       ctx.tokenExp = rec.exp || null;
+      if (keyError) keyError = null; // 之前失败过、这次成功了，别让 /health 留着旧错误
       return ctx;
     } catch (e) {
-      // 降级链：DPoP 换不到 token（refreshToken 失效等）就先退回遗留 IDE 密钥，
-      // 至少 qwen3.6 还能用，不至于整条通道瘫掉。下次重载凭据会再试 DPoP。
+      // 降级链：ecloud 还能退回遗留 IDE 密钥（只有 qwen）；lingji 没有可用的降级凭据，
+      // 直接把原因抛给客户端，别假装能用。
+      if (ctx.channel !== "ecloud") {
+        keyError = e.message;
+        throw new Error(`${e.message}（lingji 需要 DPoP，但没有可用 token）`);
+      }
       console.error(`[zhanlu-proxy] DPoP 不可用，降级到 IDE 密钥：${e.message}`);
       const cache = readKeyCache();
       ctx = {
@@ -753,6 +788,7 @@ async function authHeadersFor(method, url) {
   if (ctx.authMode === "dpop") {
     const rec = await dpopToken(ctx.dpop, false);
     ctx.tokenExp = rec.exp || null;
+    if (keyError) keyError = null;
     return dpopHeaders(ctx.dpop, rec, method, url);
   }
   return { authorization: `Bearer ${ctx.apiKey}` };
@@ -824,7 +860,6 @@ async function route(req, res) {
     }
   }
   if (p === "/v1/models" || p === "/models") return listModels(req, res);
-  if (req.method === "POST" && p.endsWith("/chat/completions")) return forward(req, res, ctx.modelBaseUrl + REQ_PATH, "POST");
   if (req.method === "POST" && p.endsWith("/chat/completions")) return forward(req, res, ctx.modelBaseUrl + REQ_PATH, "POST");
 
   res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
@@ -916,6 +951,18 @@ async function forward(req, res, upstream, method) {
     return res.end(JSON.stringify({ error: { message: "unauthorized" } }));
   }
 
+  let dumpTag = "unknown"; // 供调试存档命名
+  let dumpStamp = "";      // 与 .req.json 同一时间戳，错误存档靠它配对
+  // 上游错误响应也存一份，和 .req.json 同名（同时间戳+模型），一眼对上
+  const dumpErr = (status, txt) => {
+    if (!DUMP_DIR) return;
+    try {
+      const ts = dumpStamp || new Date().toISOString().replace(/[:.]/g, "-");
+      fs.mkdirSync(DUMP_DIR, { recursive: true });
+      fs.writeFileSync(path.join(DUMP_DIR, `${ts}__${dumpTag}.err${status}.txt`), txt);
+    } catch { /* 存档失败不影响主流程 */ }
+  };
+
   let body;
   let parsedBody = null; // 保留解析结果，供 400 重试使用
   if (method === "POST") {
@@ -931,6 +978,15 @@ async function forward(req, res, upstream, method) {
       }
       parsedBody = j;
     } catch { /* 非 JSON 就原样发 */ }
+    // 调试存档：只在设了 ZHANLU_DUMP_DIR 时落盘，文件名带时间戳+模型名便于对照
+    if (DUMP_DIR) {
+      try {
+        fs.mkdirSync(DUMP_DIR, { recursive: true });
+        dumpStamp = new Date().toISOString().replace(/[:.]/g, "-");
+        dumpTag = String(parsedBody?.model || "unknown").replace(/[^\w.-]+/g, "_");
+        fs.writeFileSync(path.join(DUMP_DIR, `${dumpStamp}__${dumpTag}.req.json`), body);
+      } catch { /* 存档失败不影响主流程 */ }
+    }
   }
 
   // flattenBody：把 messages 里的数组 content 拼成字符串（供纯文本模型重试用）
@@ -983,6 +1039,7 @@ async function forward(req, res, upstream, method) {
         r = await doFetch(body);
       } else {
         {
+          dumpErr(401, t);
           const err = upstreamErrorBody(401, t, parsedBody?.model, upstream);
           if (!res.headersSent) res.writeHead(err.status, { "content-type": "application/json; charset=utf-8" });
           return res.end(JSON.stringify(err.body));
@@ -1004,23 +1061,25 @@ async function forward(req, res, upstream, method) {
         }
         r = await doFetch(body);
       } else {
+        dumpErr(401, t);
         if (!res.headersSent) res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
         return res.end(JSON.stringify({ error: { message: "上游鉴权失败", upstream, detail: t.slice(0, 400) } }));
       }
     }
     if (r.status === 400 && parsedBody) {
+      // 注意：这段文本只能读一次。以前先 text() 判「messages结构」，没命中时又
+      // 在下面 text() 一次 → "Body is unusable: Body has already been read"，
+      // 把上游真实的 400 原因（如模型不可用）吞成了 502。
       const txt = await r.text();
-      if (txt.includes("messages结构")) {
-        // 命中纯文本模型的 400：把数组 content 拍平成字符串后重试一次
-        const flat = flattenBody(parsedBody);
-        if (flat) {
-          console.log(`[zhanlu-proxy] 400 messages结构 -> 拍平 content 重试 @ ${parsedBody.model}`);
-          r = await doFetch(flat);
-        }
+      const flatRetried = txt.includes("messages结构") && !!flattenBody(parsedBody);
+      if (flatRetried) {
+        console.log(`[zhanlu-proxy] 400 messages结构 -> 拍平 content 重试 @ ${parsedBody.model}`);
+        r = await doFetch(flattenBody(parsedBody));
       }
       if (!r.ok) {
-        const txt2 = await r.text();
+        const txt2 = flatRetried ? await r.text() : txt; // 没重试就复用已读到的文本
         console.log(`[zhanlu-proxy] 上游 ${r.status} @ ${upstream} -> ${txt2.slice(0, 200)}`);
+        dumpErr(r.status, txt2);
         {
           const err = upstreamErrorBody(r.status, txt2, parsedBody?.model, upstream);
           if (!res.headersSent) res.writeHead(err.status, { "content-type": "application/json; charset=utf-8" });
@@ -1032,6 +1091,7 @@ async function forward(req, res, upstream, method) {
       if (!r.ok) {
         const txt = await r.text();
         console.log(`[zhanlu-proxy] 上游 ${r.status} @ ${upstream} -> ${txt.slice(0, 200)}`);
+        dumpErr(r.status, txt);
         {
           const err = upstreamErrorBody(r.status, txt, parsedBody?.model, upstream);
           if (!res.headersSent) res.writeHead(err.status, { "content-type": "application/json; charset=utf-8" });

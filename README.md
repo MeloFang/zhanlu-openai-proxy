@@ -4,16 +4,21 @@
 
 零依赖，单个 `.mjs` 文件，纯 Node ≥ 18，不需要 `npm install`。
 
-> ### 状态公告（2026-12-13）
+> ### 状态公告（2026-12-29 更新）
 >
-> **`ecloud`（公网渠道）里的模型暂时无法使用。**
+> **`ecloud`（公网渠道）已恢复。** 2026-12-29 在湛卢客户端重新登录后实测：DPoP 换 token 正常，
+> `/v1/models` 返回 6 个模型（`moma/auto`、`moma/glm-5.3`、`moma/deepseek-v4.1-flash`、
+> `moma/deepseek-latest-flash`、`moma/kimi-k3.1-pro`、`moma/qwen3.6-35b-a3b`），
+> 非流式 `glm-5.3` 与流式 `deepseek-v4.1-flash` 对话都通，refreshToken 已正常回写。
+> 2026-12-13 记录的那次失败与**出口网络策略 / refreshToken 失效**有关，受限出口下仍可能复现（见「已知限制」）。
 >
-> 表现为：换 token 时 `fetch failed` 或 `401`，代理侧 `/health` 的 `keyError` 有值、请求报 503，
-> 或降级到遗留密钥后只剩 `moma/qwen3.6-35b-a3b`；客户端里常显示「API 密钥无效」。
-> **反复重新登录没有用**，这是刷新链一次性 + 网络出口策略的问题（详见下文「已知限制」）。
+> **两个渠道的网关现在都只认 DPoP 设备签名（公网另有只绑单模型的 `sk-` 虚拟密钥），会话 JWT / 会话 id 已不再被接受。**
+> 本代理统一为 **DPoP 优先**：只要凭据里有 `cloudSession` 且设备密钥可读，`lingji` 与 `ecloud` 走同一条鉴权链。
 >
-> 目前可用的是**内网渠道 `lingji`**（需零信任接入业务网），模型包 `glm-5.3`、`glm-5.3-flash`、
-> `deepseek-v4.1-flash`、`qwen3.6-35b-a3b` 等。等 ecloud 恢复后会在此处更新。
+> - `ecloud`（公网）：DPoP 失败会自动降级到遗留 IDE 密钥，但那时只剩 `moma/qwen3.6-35b-a3b`；
+> - `lingji`（内网，需零信任接入业务网）：**没有降级凭据**，DPoP 换不到 token 会直接报 503，不再回落到 JWT。
+>
+> 遇到 `keyError` 先看「已知限制」，不要反复重新登录。
 
 > ### 使用前必读
 >
@@ -82,16 +87,16 @@
 | `api` | 传统 API key 模式（老格式，保留兼容） | `key` 解密出的明文 key |
 | `zhanlu_session` | 会话模式（当前 `lingji` 与 `ecloud` 都是这条） | 见下：两个渠道取法**不同** |
 
-会话模式下，`key` 解密出来是**会话 id**，但两个渠道的网关要求不一样：
+会话模式下，`key` 解密出来是**会话 id**，它本身不能当 Bearer。真正能用的凭据：
 
-| 渠道 | 上游 | 能直接当 Bearer 的 |
+| 渠道 | 上游 | 鉴权方式 |
 |---|---|---|
-| `lingji`（内网） | `https://rdcloud.4c.hq.cmcc/.../aigateway` | `profile.lingjiAccessToken`（moss JWT，带 `exp`，数小时有效） |
-| `ecloud`（公网） | `https://ecloud.10086.cn/api/query/aigateway` | **什么都没有** —— 必须用会话换一把 `sk-` 虚拟密钥 |
+| `lingji`（内网） | `https://rdcloud.4c.hq.cmcc/.../aigateway` | **DPoP 设备签名**（用 `cloudSession.refreshToken` 换短期 accessToken）。`profile.lingjiAccessToken`（moss JWT）仅作旧网关兜底，现网已被 401 |
+| `ecloud`（公网） | `https://ecloud.10086.cn/api/query/aigateway` | **DPoP 设备签名**（同上）；拿不到设备密钥或 DPoP 失败时，才用会话换 `sk-` 虚拟密钥（只绑一个模型） |
 
 > 若某账号 `key` 解出来是 `reauthentication-required`，说明该账号在湛卢里已掉登录，必须重新登录，代理无法代劳。
 
-### 公网 ecloud 的正牌通道：DPoP 设备签名
+### 正牌通道：DPoP 设备签名（内网 `lingji` 与公网 `ecloud` 通用）
 
 客户端请求网关时**根本不用 API key**，用的是 DPoP（RFC 9449）。反编译 `zhanlu-agent/bin/zl.exe` 后确认的流程：
 
@@ -104,16 +109,20 @@
 4. 收到 `401` + `WWW-Authenticate: DPoP error="invalid_token"` 就重换 token 再试一次。
 
 这条通道拿到的是**账号完整授权**，`glm-5.3` / `glm-5.3-flash` / `deepseek-v4.1-flash` 全都能用。
-本项目的顺序是 **DPoP 优先，失败自动降级到遗留 IDE 密钥**（那时只剩 `moma/qwen3.6-35b-a3b`）。
+两个渠道的鉴权基址都在各账号凭据的 `cloudSession.cloudBaseUrl` 里（形如 `…/api/query/zhanlu-cloud`），
+网关 id 取 `cloudSession.gateways` 与 `modelBaseUrl` 匹配的那一项（`official`）。
+本项目的顺序是 **DPoP 优先**：`ecloud` 失败会自动降级到遗留 IDE 密钥（那时只剩 `moma/qwen3.6-35b-a3b`）；
+`lingji` 没有降级凭据，失败直接报 503。
 
 ⚠️ `.zhanlu-device.json` 用 AAD `zhanlu-device-v1` 可解出设备 EC 私钥，签名就是用它。
 ⚠️ **`refreshToken` 是一次性的**：换一次，旧的就作废。所以代理换完会把新 token
 **回写进 `auth_zhanlu.json`**（先备份成 `.proxy-bak`，可用 `ZHANLU_NO_WRITEBACK=1` 关闭），
 让客户端和代理共用同一条链。若已失效，报错会明确要求去客户端重新登录。
 
-### 已知限制：ecloud 渠道的模型暂时无法使用
+### 已知限制：ecloud 渠道在受限出口下换不到 token
 
-> **当前状态（2026-12-13）：ecloud 渠道的模型暂时用不了，请改用内网 `lingji`。** 下面记录现象与原因，便于恢复后核对。
+> **2026-12-29 复测：ecloud 已恢复（见顶部公告）。** 下面保留 2026-12-13 在受限出口下记录的现象与原因：
+> 出口变化或 refreshToken 失效时仍可能复现，便于对照排查。
 
 ecloud（公网渠道）不是「有网就能用」。实测在**公司外网出口 / 办公网策略限制**的环境下，会出现：
 
@@ -167,15 +176,17 @@ cause: unable to verify the first certificate;
        if the root CA is installed locally, try running Node.js with --use-system-ca
 ```
 
-`--use-system-ca` 救不了——这张 CA **不在 Windows 证书库里**。湛卢客户端自己带了一份：
+`--use-system-ca` 救不了——这张 CA **不在 Windows 证书库里**。湛卢客户端自己带了一份（安装盘符可选，实测有装在 `E:\Zhanlu` 的）：
 
 ```
-C:\Program Files\Zhanlu\resources\app\zhanlu-agent\resources\cmcc-internal-ca-bundle.pem
+<湛卢安装目录>\resources\app\zhanlu-agent\resources\cmcc-internal-ca-bundle.pem
   → CMCA Internal Root CA_2048 (China Mobile)
+  → CMCA Internal  Server CA_2048
 ```
 
-代理启动时把它并入默认信任链（`tls.setDefaultCACertificates`），所以不需要任何环境变量。
-这是「信任这张企业 CA」，**不是**关掉 TLS 校验。要换路径用 `ZHANLU_CA_BUNDLE`。
+代理启动时自动在 `C:\Program Files\Zhanlu`、`C:\Program Files (x86)\Zhanlu` 以及各盘符根目录（`C:\Zhanlu` … `H:\Zhanlu`）找这份 PEM，
+并入默认信任链（`tls.setDefaultCACertificates`），所以不需要任何环境变量；启动日志会打印实际用了哪个文件。
+这是「信任这张企业 CA」，**不是**关掉 TLS 校验。装在别处时用 `ZHANLU_CA_BUNDLE` 指过去。
 
 ### 初始化失败不会让端口消失
 
@@ -366,9 +377,10 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
 | `PROXY_API_KEY` | 空 | 设置后本端口要求 `Authorization: Bearer <key>`；留空则本机回环免校验 |
 | `MODEL_FALLBACK` | 内置 9 个 `moma/*` | 上游 `/models` 不可用时的兜底清单，逗号分隔；设空串则完全依赖上游 |
 | `ZHANLU_AUTH_DIR` | `~/.local/share/zhanlu` | 凭证目录（ecloud 的 `sk-` 缓存也写这里，权限 600） |
+| `ZHANLU_DUMP_DIR` | 空 | 调试存档目录。设置后把每个请求体（`.req.json`）和上游错误响应（`.err<状态码>.txt`）存进去，用来排查上游「内容安全审核」到底拒绝了什么；不设则完全不落盘。请求体含完整对话内容，排完记得关掉并删除目录 |
 | `UPSTREAM_PATH` | `/chat/completions` | 上游对话路径 |
 | `UPSTREAM_MODELS` | 内网 `/models`、公网 `/v1/models` | 上游模型清单路径（公网网关的 `/models` 返回 403） |
-| `ZHANLU_CA_BUNDLE` | 湛卢内置 `cmcc-internal-ca-bundle.pem` | 额外信任的企业根证书路径 |
+| `ZHANLU_CA_BUNDLE` | 自动探测湛卢安装目录 | 额外信任的企业根证书路径；湛卢装在非常规位置时指过去 |
 
 ---
 

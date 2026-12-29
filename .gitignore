@@ -22,3 +22,9 @@ desktop.ini
 # Node
 node_modules/
 npm-debug.log*
+
+# 调试存档（ZHANLU_DUMP_DIR）：含完整对话内容，绝不提交
+dumps/
+
+# install-task.ps1 生成的看门狗（内嵌本机 node 绝对路径与账号名）
+watchdog-*.cmd
