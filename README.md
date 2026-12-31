@@ -2,7 +2,7 @@
 
 把**湛卢（Zhanlu）**客户端登录态里的模型，反代成**本机 OpenAI 兼容接口**，让 DSH、WorkBuddy、opencode、Cherry Studio、ChatBox、自研 Agent 等任意客户端都能像调用 `/v1/chat/completions` 一样使用它。
 
-零依赖，单个 `.mjs` 文件，纯 Node ≥ 18，不需要 `npm install`。
+零依赖，两个 `.mjs` 源文件（`index.mjs` 主程序 + `responses.mjs` Responses 适配），纯 Node ≥ 18，不需要 `npm install`。
 
 > ### 状态公告（2026-12-31 更新）
 >
@@ -491,11 +491,13 @@ ecloud 公网渠道在公司外网、办公网出口下经常连不上鉴权服�
 ## 目录结构
 
 ```
-index.mjs              主程序（单文件，零依赖）
+index.mjs              主程序（零依赖）
+responses.mjs          /v1/responses 适配：Responses <-> chat/completions 双向转换
 start.cmd              Windows 前台启动 / stop / status
 start.ps1              PowerShell 前台启动
 watchdog.cmd           看门狗（死循环重启）
 install-task.ps1       注册开机自启的常驻计划任务（S4U）
+run-restart-task.cmd   双击自动提权重启 8789 常驻任务并探测新代码是否加载
 package.json           元信息与脚本（npm start / accounts / check）
 README.md              本文件
 CHANGELOG.md           更新日志
