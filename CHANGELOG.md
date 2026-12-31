@@ -41,7 +41,12 @@
 
 ### 文档
 
-- **状态公告更新为 2026-12-29**：`ecloud` 重新登录后实测恢复（DPoP `/v1/models` 6 个模型，
+- **状态公告更新为 2026-12-31**：`ecloud` 重新登录后恢复，DPoP 正常，`glm-5.3`、`deepseek-latest-flash`、
+  `kimi-k3.1-pro` 实测可用，代理凭据热重载无需重启；补充 12-31 登录前 DPoP `fetch failed` 降级后
+  只剩单模型、报 `403 team_model_access_denied` 的记录。
+- 新增 `run-restart-task.cmd`：双击自动提权（UAC）执行 `restart-task-elevated.ps1` 重启 8789 常驻任务，
+  结束后打印任务日志并用 `POST /v1/responses` 返回码判断新代码是否已加载（路径按作者本机配置写死）。
+- 原 2026-12-29 公告：`ecloud` 重新登录后实测恢复（DPoP `/v1/models` 6 个模型，
   `glm-5.3` 非流式、`deepseek-v4.1-flash` 流式均正常，refreshToken 回写正常）；
   「已知限制」保留 12-13 的受限出口记录备查。
 

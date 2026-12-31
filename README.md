@@ -4,13 +4,16 @@
 
 零依赖，单个 `.mjs` 文件，纯 Node ≥ 18，不需要 `npm install`。
 
-> ### 状态公告（2026-12-29 更新）
+> ### 状态公告（2026-12-31 更新）
 >
-> **`ecloud`（公网渠道）已恢复。** 2026-12-29 在湛卢客户端重新登录后实测：DPoP 换 token 正常，
+> **`ecloud`（公网渠道）可用。** 2026-12-31 在湛卢客户端重新登录后实测：DPoP 换 token 正常，
+> 8789 常驻代理在首个请求时自动热重载新凭据（**无需重启**），`glm-5.3`、`deepseek-latest-flash`、
+> `kimi-k3.1-pro` 三个模型均正常回复，refreshToken 已回写 `auth_zhanlu.json`；
 > `/v1/models` 返回 6 个模型（`moma/auto`、`moma/glm-5.3`、`moma/deepseek-v4.1-flash`、
-> `moma/deepseek-latest-flash`、`moma/kimi-k3.1-pro`、`moma/qwen3.6-35b-a3b`），
-> 非流式 `glm-5.3` 与流式 `deepseek-v4.1-flash` 对话都通，refreshToken 已正常回写。
-> 2026-12-13 记录的那次失败与**出口网络策略 / refreshToken 失效**有关，受限出口下仍可能复现（见「已知限制」）。
+> `moma/deepseek-latest-flash`、`moma/kimi-k3.1-pro`、`moma/qwen3.6-35b-a3b`）。
+> 12-31 登录前出现过一次 DPoP `fetch failed`：降级到 IDE 密钥后只剩 `qwen3.6-35b-a3b`，换模型报
+> `403 team_model_access_denied`，重新登录即恢复。这类失败与**出口网络策略 / refreshToken 失效**有关，
+> 受限出口下仍可能复现（见「已知限制」）。
 >
 > **两个渠道的网关现在都只认 DPoP 设备签名（公网另有只绑单模型的 `sk-` 虚拟密钥），会话 JWT / 会话 id 已不再被接受。**
 > 本代理统一为 **DPoP 优先**：只要凭据里有 `cloudSession` 且设备密钥可读，`lingji` 与 `ecloud` 走同一条鉴权链。
@@ -121,7 +124,7 @@
 
 ### 已知限制：ecloud 渠道在受限出口下换不到 token
 
-> **2026-12-29 复测：ecloud 已恢复（见顶部公告）。** 下面保留 2026-12-13 在受限出口下记录的现象与原因：
+> **2026-12-31 复测：ecloud 已恢复（见顶部公告），重新登录后 DPoP 正常。** 下面保留 2026-12-13 在受限出口下记录的现象与原因：
 > 出口变化或 refreshToken 失效时仍可能复现，便于对照排查。
 
 ecloud（公网渠道）不是「有网就能用」。实测在**公司外网出口 / 办公网策略限制**的环境下，会出现：
