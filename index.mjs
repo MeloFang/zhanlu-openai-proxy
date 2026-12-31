@@ -24,6 +24,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import { responsesToChat, chatToResponses, createResponsesStream } from "./responses.mjs";
 
 const HOME = os.homedir();
 const AUTH_DIR = process.env.ZHANLU_AUTH_DIR || path.join(HOME, ".local", "share", "zhanlu");
@@ -861,6 +862,8 @@ async function route(req, res) {
   }
   if (p === "/v1/models" || p === "/models") return listModels(req, res);
   if (req.method === "POST" && p.endsWith("/chat/completions")) return forward(req, res, ctx.modelBaseUrl + REQ_PATH, "POST");
+  // Codex 等只认 Responses API 的客户端：请求翻成 chat 发给上游，回包再翻回 Responses 协议
+  if (req.method === "POST" && p.endsWith("/responses")) return forward(req, res, ctx.modelBaseUrl + REQ_PATH, "POST", { responses: true });
 
   res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify({ error: { message: `not found: ${p}` } }));
@@ -945,7 +948,7 @@ function upstreamErrorBody(status, detail, model, upstream) {
   };
 }
 
-async function forward(req, res, upstream, method) {
+async function forward(req, res, upstream, method, opts = {}) {
   if (!authed(req)) {
     res.writeHead(401, { "content-type": "application/json" });
     return res.end(JSON.stringify({ error: { message: "unauthorized" } }));
@@ -965,6 +968,7 @@ async function forward(req, res, upstream, method) {
 
   let body;
   let parsedBody = null; // 保留解析结果，供 400 重试使用
+  let responsesMeta = null; // /v1/responses 适配：客户端要的模型名、response id 等，回包按 Responses 协议重组
   if (method === "POST") {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -972,11 +976,24 @@ async function forward(req, res, upstream, method) {
     // 剥模型名前缀；解析后的对象保存到 parsedBody 供重试用
     try {
       const j = JSON.parse(body.toString("utf8"));
-      if (MODEL_PREFIX && typeof j.model === "string") {
-        j.model = stripPrefix(j.model);
-        body = Buffer.from(JSON.stringify(j), "utf8");
+      if (opts.responses) {
+        responsesMeta = {
+          id: "resp_" + crypto.randomBytes(12).toString("hex"),
+          createdAt: Math.floor(Date.now() / 1000),
+          model: j.model,
+          instructions: typeof j.instructions === "string" ? j.instructions : null,
+        };
+        const chat = responsesToChat(j);
+        if (MODEL_PREFIX && typeof chat.model === "string") chat.model = stripPrefix(chat.model);
+        parsedBody = chat;
+        body = Buffer.from(JSON.stringify(chat), "utf8");
+      } else {
+        if (MODEL_PREFIX && typeof j.model === "string") {
+          j.model = stripPrefix(j.model);
+          body = Buffer.from(JSON.stringify(j), "utf8");
+        }
+        parsedBody = j;
       }
-      parsedBody = j;
     } catch { /* 非 JSON 就原样发 */ }
     // 调试存档：只在设了 ZHANLU_DUMP_DIR 时落盘，文件名带时间戳+模型名便于对照
     if (DUMP_DIR) {
@@ -1024,6 +1041,52 @@ async function forward(req, res, upstream, method) {
       if (done) { res.end(); break; }
       res.write(Buffer.from(value));
     }
+  };
+
+  // /v1/responses：把上游的 chat 回包（流式 SSE 或整包 JSON）翻成 Responses 协议
+  const sendOk = async (r) => {
+    if (!opts.responses) return streamResponse(r);
+    const ct = (r.headers.get("content-type") || "").toLowerCase();
+    // 上游没有按 SSE 回（有些网关无视 stream 直接给整包 JSON）
+    if (!ct.includes("text/event-stream")) {
+      const txt = await r.text();
+      let j = null;
+      try { j = JSON.parse(txt); } catch { /* 下面按失败处理 */ }
+      if (parsedBody && parsedBody.stream) {
+        const tr = createResponsesStream(res, responsesMeta);
+        if (j && Array.isArray(j.choices)) { tr.onChunk(j); tr.finish(); }
+        else tr.fail((j && j.error && j.error.message) || txt.slice(0, 300));
+        return;
+      }
+      if (!j || j.error) {
+        const status = (j && j.error) ? r.status : 502;
+        if (!res.headersSent) res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        return res.end(JSON.stringify(j && j.error ? j : { error: { message: `上游回包无法解析：${txt.slice(0, 200)}` } }));
+      }
+      if (!res.headersSent) res.writeHead(r.status, { "content-type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify(chatToResponses(j, responsesMeta)));
+    }
+    const tr = createResponsesStream(res, responsesMeta);
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).replace(/\r$/, "");
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        let obj;
+        try { obj = JSON.parse(payload); } catch { continue; }
+        tr.onChunk(obj);
+      }
+    }
+    tr.finish();
   };
 
   try {
@@ -1086,7 +1149,7 @@ async function forward(req, res, upstream, method) {
           return res.end(JSON.stringify(err.body));
         }
       }
-      await streamResponse(r);
+      await sendOk(r);
     } else {
       if (!r.ok) {
         const txt = await r.text();
@@ -1098,7 +1161,7 @@ async function forward(req, res, upstream, method) {
           return res.end(JSON.stringify(err.body));
         }
       }
-      await streamResponse(r);
+      await sendOk(r);
     }
   } catch (e) {
     const cause = String(e.cause?.message || e.cause || "");

@@ -11,6 +11,11 @@
 
 ### 新增
 
+- **`/v1/responses` 适配层（`responses.mjs`）**：给只认 Responses API 的客户端（Codex / ChatGPT 桌面版）用。
+  请求翻成 chat/completions 发给上游，回包翻回 Responses 事件流（`response.created` / `output_text.delta` /
+  `function_call_arguments.delta` / `output_item.done` / `response.completed`），支持文本、图片、
+  function 工具调用与多轮 `function_call_output`；namespace 工具组、`web_search`、`previous_response_id`、
+  `reasoning_content` 不回传。用 codex CLI 0.180 实测通过（`glm-5.3`、`deepseek-latest-flash`，含工具往返）。
 - **`ZHANLU_DUMP_DIR` 调试存档**：设置后把每个请求体存成 `<时间戳>__<模型>.req.json`，
   上游错误响应存成同时间戳的 `.err<状态码>.txt`，用于排查上游「内容安全审核」到底拒了什么。
   不设则完全不落盘；请求体含完整对话内容，`.gitignore` 已忽略 `dumps/`。

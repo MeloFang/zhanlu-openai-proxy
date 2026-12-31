@@ -365,6 +365,22 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
 
 > WorkBuddy 的模型列表是**平铺**的，没有 provider 分组。两个实例用同一个模型名（如 `moma/glm-5.3`）会互相覆盖，所以这里的 `id` 必须带前缀。注意 `id` 是发给上游的模型名，前缀必须与实例的 `MODEL_PREFIX` 一致，代理会在转发前剥掉。
 
+**Codex**（ChatGPT 桌面版「添加网关或自定义提供商」/ codex CLI，只认 Responses API，见下节）：
+
+```toml
+# ~/.codex/config.toml
+model = "ecloud/moma/glm-5.3"
+model_provider = "zhanlu-ecloud"
+
+[model_providers.zhanlu-ecloud]
+name = "湛卢 ecloud（本机代理）"
+base_url = "http://127.0.0.1:8789/v1"
+env_key = "ZHANLU_PROXY_API_KEY"   # 值任意，回环免校验
+wire_api = "responses"
+```
+
+> 新版 Codex 已移除 `wire_api = "chat"`，所以中转到 `/v1/chat/completions` 走不通——代理加了 `/v1/responses` 适配层（`responses.mjs`）专门接它。
+
 ---
 
 ## 环境变量
@@ -391,6 +407,20 @@ install-task.ps1 -Account ecloud -Port 8789 -Name zhanlu-proxy-ecloud -ModelPref
 | GET | `/health` | 健康检查：账号、上游地址、key 掩码、前缀、运行时长 |
 | GET | `/v1/models` | 模型清单（优先上游实时列表，失败回退内置清单） |
 | POST | `/v1/chat/completions` | 对话，支持 SSE 流式（字节级原样透传） |
+| POST | `/v1/responses` | Responses API 适配（Codex 等）：请求翻成 chat 发给上游，回包（流式/非流式）再翻回 Responses 协议 |
+
+### Responses API 适配说明
+
+上游网关只有 chat/completions，而 Codex 只认 Responses API，`responses.mjs` 做双向翻译：
+
+- 请求：`instructions` + `developer/system` 合并成一条 system；`function_call` / `function_call_output` 还原成
+  `assistant.tool_calls` + `role: tool`；`function` 类型工具转成 chat function 工具；`input_image` 转 `image_url`。
+- 回包流式：`response.created/in_progress` → `output_item.added` → `output_text.delta` 或
+  `function_call_arguments.delta` → `output_item.done` → `response.completed`（带 usage）。
+- **不支持**：namespace 工具组（Codex 的 `message_user`、`multi_agent_v1`、`goals`）、内置 `web_search`、
+  `previous_response_id`、结构化输出 `text.format`、推理过程（`reasoning_content` 不回传给客户端）。
+  这些工具只是静默少掉，文本与常规 function 工具（`exec_command` 等）正常。
+- 实测（codex CLI 0.180）：`glm-5.3`、`deepseek-latest-flash` 文本对话与工具调用往返均通过。
 
 ---
 
